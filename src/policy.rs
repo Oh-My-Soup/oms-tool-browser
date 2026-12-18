@@ -1,0 +1,679 @@
+//! Fail-closed SSRF defense, `NetworkConnect` origin authorization, mid-navigation
+//! redirect reauthorization (RFC-0001 v5 §4.3, `B5`), and `BrowserEval` capability gating.
+
+use crate::error::BrowserError;
+use oms_contracts::{
+    ApprovalSeverity, CapabilitySpec, NetworkProtocol, RedirectPolicy, SchedulingClass,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use url::Url;
+
+/// Opaque resource handle required in `CapabilitySpec::ProcessSpawn` to unlock `evaluate`.
+pub const BROWSER_EVAL_CAPABILITY_HANDLE: &str = "browser-eval";
+
+/// Opaque resource handle representing standard browser navigation/interaction (`open`, `navigate`, `snapshot`, `click`, etc.).
+pub const BROWSER_NAV_CAPABILITY_HANDLE: &str = "browser-navigate";
+
+/// High-level browser action discriminator used for scheduling and approval classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserActionKind {
+    Open,
+    Navigate,
+    Snapshot,
+    Click,
+    Type,
+    Fill,
+    Press,
+    Evaluate,
+    Screenshot,
+    Tabs,
+    Mode,
+    Close,
+}
+
+/// Authority classification for a single browser action (RFC-0001 §4.3, R6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserActionAuthority {
+    pub scheduling_class: SchedulingClass,
+    pub approval_severity: ApprovalSeverity,
+    pub requires_browser_eval: bool,
+}
+
+/// Classify a [`BrowserActionKind`] into its OMS [`SchedulingClass`], [`ApprovalSeverity`],
+/// and whether it requires explicit `BrowserEval` authorization.
+pub fn classify_browser_action(action: BrowserActionKind) -> BrowserActionAuthority {
+    match action {
+        BrowserActionKind::Snapshot
+        | BrowserActionKind::Screenshot
+        | BrowserActionKind::Tabs => BrowserActionAuthority {
+            scheduling_class: SchedulingClass::Read,
+            approval_severity: ApprovalSeverity::Low,
+            requires_browser_eval: false,
+        },
+        BrowserActionKind::Open
+        | BrowserActionKind::Navigate
+        | BrowserActionKind::Click
+        | BrowserActionKind::Type
+        | BrowserActionKind::Fill
+        | BrowserActionKind::Press
+        | BrowserActionKind::Mode
+        | BrowserActionKind::Close => BrowserActionAuthority {
+            scheduling_class: SchedulingClass::Write,
+            approval_severity: ApprovalSeverity::Medium,
+            requires_browser_eval: false,
+        },
+        BrowserActionKind::Evaluate => BrowserActionAuthority {
+            scheduling_class: SchedulingClass::Exec,
+            approval_severity: ApprovalSeverity::High,
+            requires_browser_eval: true,
+        },
+    }
+}
+
+/// Explicit browser capability flags for in-process callers and policy evaluation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserCapability {
+    /// Read/navigation/DOM-interaction without arbitrary page script evaluation.
+    BrowserNavigate,
+    /// Arbitrary page JavaScript evaluation (`Runtime.evaluate`), gated behind `SchedulingClass::Exec` + `ApprovalSeverity::High`.
+    BrowserEval,
+}
+
+/// Validated, normalized `<scheme>://<host>[:<non-default-port>]` origin.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct NormalizedOrigin {
+    scheme: String,
+    host: String,
+    port: u16,
+    canonical: String,
+}
+
+impl NormalizedOrigin {
+    /// Parse and normalize an origin or URL into canonical `<scheme>://<host>[:<port>]` form.
+    /// Does NOT perform SSRF filtering by itself; use [`validate_navigation_url`] for untrusted URLs.
+    pub fn parse(raw: &str) -> Result<Self, BrowserError> {
+        let parsed = Url::parse(raw.trim()).map_err(|e| {
+            BrowserError::InvalidArgument(format!("invalid URL or origin `{raw}`: {e}"))
+        })?;
+        Self::from_url(&parsed)
+    }
+
+    /// Extract canonical origin from an already-parsed [`Url`].
+    pub fn from_url(url: &Url) -> Result<Self, BrowserError> {
+        let scheme = url.scheme().to_ascii_lowercase();
+        let raw_host = url.host_str().ok_or_else(|| {
+            BrowserError::InvalidArgument(format!("URL `{url}` is missing a host"))
+        })?;
+        let host = normalize_host_str(raw_host);
+        let default_port = match scheme.as_str() {
+            "http" | "ws" => Some(80),
+            "https" | "wss" => Some(443),
+            _ => None,
+        };
+        let port = match (url.port(), default_port) {
+            (Some(p), _) => p,
+            (None, Some(dp)) => dp,
+            (None, None) => {
+                return Err(BrowserError::InvalidArgument(format!(
+                    "URL `{url}` has no default or explicit port"
+                )));
+            }
+        };
+        let formatted_host = if host.contains(':') {
+            format!("[{host}]")
+        } else {
+            host.clone()
+        };
+        let canonical = if Some(port) == default_port {
+            format!("{scheme}://{formatted_host}")
+        } else {
+            format!("{scheme}://{formatted_host}:{port}")
+        };
+        Ok(Self {
+            scheme,
+            host,
+            port,
+            canonical,
+        })
+    }
+
+    pub fn scheme(&self) -> &str {
+        &self.scheme
+    }
+
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.canonical
+    }
+}
+
+fn normalize_host_str(raw: &str) -> String {
+    let stripped = raw
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw);
+    stripped.trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// Check whether `cdp_url` targets a local loopback relay endpoint (parity with upstream `isLoopbackRelayUrl`).
+pub fn is_loopback_relay_url(cdp_url: &str) -> bool {
+    let Ok(parsed) = Url::parse(cdp_url.trim()) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let norm = normalize_host_str(host);
+    matches!(norm.as_str(), "127.0.0.1" | "localhost" | "::1")
+}
+
+/// Unconditionally blocked cloud-metadata and internal hostnames.
+const BLOCKED_METADATA_HOSTS: &[&str] = &[
+    "metadata.google.internal",
+    "metadata.goog",
+    "metadata",
+    "instance-data",
+    "instance-data.ec2.internal",
+    "metadata.azure.internal",
+    "metadata.packet.net",
+];
+
+fn check_ipv4_ssrf(ip: Ipv4Addr, raw_url: &str) -> Result<(), BrowserError> {
+    let octets = ip.octets();
+
+    // 0.0.0.0/8 ("this network" / unspecified bind wildcard)
+    if octets[0] == 0 {
+        return Err(BrowserError::SsrfBlocked {
+            url: raw_url.to_owned(),
+            reason: format!("unspecified/zero IPv4 address `{ip}` (0.0.0.0/8) is forbidden"),
+        });
+    }
+
+    // 169.254.0.0/16 link-local & AWS/GCP/Azure IMDS (169.254.169.254)
+    if octets[0] == 169 && octets[1] == 254 {
+        return Err(BrowserError::SsrfBlocked {
+            url: raw_url.to_owned(),
+            reason: format!(
+                "IPv4 link-local / cloud metadata endpoint `{ip}` (169.254.0.0/16) is forbidden"
+            ),
+        });
+    }
+
+    // Alibaba Cloud IMDS (100.100.100.200)
+    if octets == [100, 100, 100, 200] {
+        return Err(BrowserError::SsrfBlocked {
+            url: raw_url.to_owned(),
+            reason: "Alibaba Cloud metadata endpoint `100.100.100.200` is forbidden".to_owned(),
+        });
+    }
+
+    // Oracle Cloud IMDS (192.0.0.192)
+    if octets == [192, 0, 0, 192] {
+        return Err(BrowserError::SsrfBlocked {
+            url: raw_url.to_owned(),
+            reason: "cloud metadata endpoint `192.0.0.192` is forbidden".to_owned(),
+        });
+    }
+
+    // Broadcast / multicast
+    if ip.is_broadcast() || ip.is_multicast() {
+        return Err(BrowserError::SsrfBlocked {
+            url: raw_url.to_owned(),
+            reason: format!("broadcast/multicast IPv4 `{ip}` is forbidden"),
+        });
+    }
+
+    Ok(())
+}
+
+fn check_ipv6_ssrf(ip: Ipv6Addr, raw_url: &str) -> Result<(), BrowserError> {
+    if ip.is_unspecified() {
+        return Err(BrowserError::SsrfBlocked {
+            url: raw_url.to_owned(),
+            reason: "unspecified IPv6 address `::` is forbidden".to_owned(),
+        });
+    }
+
+    if ip.is_multicast() {
+        return Err(BrowserError::SsrfBlocked {
+            url: raw_url.to_owned(),
+            reason: format!("multicast IPv6 `{ip}` is forbidden"),
+        });
+    }
+
+    // Prevent IPv4-mapped IPv6 bypasses such as `[::ffff:169.254.169.254]` or `[::ffff:0.0.0.0]`.
+    if let Some(mapped_v4) = ip.to_ipv4_mapped() {
+        check_ipv4_ssrf(mapped_v4, raw_url)?;
+    }
+
+    let segs = ip.segments();
+
+    // AWS EC2 IPv6 IMDS (`fd00:ec2::254`)
+    if segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254] {
+        return Err(BrowserError::SsrfBlocked {
+            url: raw_url.to_owned(),
+            reason: "AWS EC2 IPv6 metadata endpoint `fd00:ec2::254` is forbidden".to_owned(),
+        });
+    }
+
+    // IPv6 link-local `fe80::/10`
+    if (segs[0] & 0xffc0) == 0xfe80 {
+        return Err(BrowserError::SsrfBlocked {
+            url: raw_url.to_owned(),
+            reason: format!("IPv6 link-local address `{ip}` ([fe80::]/10) is forbidden"),
+        });
+    }
+
+    Ok(())
+}
+
+/// Validate a candidate URL against forbidden schemes (`file://`, `chrome://`, `devtools://`,
+/// `javascript:`, unapproved `data:`) and unconditional SSRF endpoints (`169.254.169.254`,
+/// `100.100.100.200`, `metadata.google.internal`, `fd00:ec2::254`, `[fe80::]/10`, `0.0.0.0`).
+///
+/// Returns `Ok(Some(NormalizedOrigin))` for valid `http`/`https` URLs, or `Ok(None)` only for
+/// explicitly approved `data:` URLs when `allow_data_urls` is `true`.
+pub fn validate_navigation_url(
+    raw_url: &str,
+    allow_data_urls: bool,
+) -> Result<Option<NormalizedOrigin>, BrowserError> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return Err(BrowserError::InvalidArgument(
+            "navigation URL must not be empty".to_owned(),
+        ));
+    }
+
+    // Reject control characters (NUL/CR/LF) before parsing.
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err(BrowserError::InvalidArgument(
+            "navigation URL contains forbidden control characters".to_owned(),
+        ));
+    }
+
+    let parsed = Url::parse(trimmed).map_err(|e| {
+        BrowserError::InvalidArgument(format!("malformed navigation URL `{trimmed}`: {e}"))
+    })?;
+
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    match scheme.as_str() {
+        "file" | "chrome" | "chrome-extension" | "chrome-untrusted" | "devtools"
+        | "javascript" | "vbscript" | "view-source" | "about" | "blob" | "ftp" | "ws" | "wss" => {
+            return Err(BrowserError::SchemeDenied {
+                scheme,
+                url: trimmed.to_owned(),
+            });
+        }
+        "data" => {
+            if allow_data_urls {
+                return Ok(None);
+            }
+            return Err(BrowserError::SchemeDenied {
+                scheme,
+                url: trimmed.to_owned(),
+            });
+        }
+        "http" | "https" => {}
+        other => {
+            return Err(BrowserError::SchemeDenied {
+                scheme: other.to_owned(),
+                url: trimmed.to_owned(),
+            });
+        }
+    }
+
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(BrowserError::SsrfBlocked {
+            url: trimmed.to_owned(),
+            reason: "URL userinfo credentials (`user:pass@host`) are forbidden".to_owned(),
+        });
+    }
+
+    let raw_host = parsed.host_str().ok_or_else(|| {
+        BrowserError::InvalidArgument(format!("navigation URL `{trimmed}` is missing a host"))
+    })?;
+    let host = normalize_host_str(raw_host);
+    if host.is_empty() {
+        return Err(BrowserError::InvalidArgument(format!(
+            "navigation URL `{trimmed}` has an empty host"
+        )));
+    }
+
+    if BLOCKED_METADATA_HOSTS.contains(&host.as_str())
+        || host.ends_with(".metadata.google.internal")
+    {
+        return Err(BrowserError::SsrfBlocked {
+            url: trimmed.to_owned(),
+            reason: format!("cloud metadata hostname `{host}` is forbidden"),
+        });
+    }
+
+    // Check IP literals (both `url::Host` parsed IPv4/IPv6 and standard `IpAddr` parsing).
+    match parsed.host() {
+        Some(url::Host::Ipv4(v4)) => check_ipv4_ssrf(v4, trimmed)?,
+        Some(url::Host::Ipv6(v6)) => check_ipv6_ssrf(v6, trimmed)?,
+        Some(url::Host::Domain(dom)) => {
+            let norm_dom = normalize_host_str(dom);
+            if let Ok(ip) = norm_dom.parse::<IpAddr>() {
+                match ip {
+                    IpAddr::V4(v4) => check_ipv4_ssrf(v4, trimmed)?,
+                    IpAddr::V6(v6) => check_ipv6_ssrf(v6, trimmed)?,
+                }
+            }
+            // Block octal/hex/decimal single-integer IPv4 encodings that url crate might leave as domain if malformed,
+            // e.g. pure numeric domain label `2852039166` or `0x0`.
+            if norm_dom.chars().all(|c| c.is_ascii_digit())
+                || norm_dom.starts_with("0x")
+                    && norm_dom[2..].chars().all(|c| c.is_ascii_hexdigit())
+            {
+                return Err(BrowserError::SsrfBlocked {
+                    url: trimmed.to_owned(),
+                    reason: format!("ambiguous integer IP encoding `{norm_dom}` is forbidden"),
+                });
+            }
+        }
+        None => {
+            return Err(BrowserError::InvalidArgument(format!(
+                "navigation URL `{trimmed}` has no host"
+            )));
+        }
+    }
+
+    NormalizedOrigin::from_url(&parsed).map(Some)
+}
+
+/// Configured origin allowlist, redirect policy, and capability rules for [`crate::BrowserSupervisor`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserSecurityPolicy {
+    /// Static origin grants configured on the browser supervisor (combined with per-call `ToolInvocation.granted_capabilities`).
+    pub allowed_origins: BTreeSet<NormalizedOrigin>,
+    /// Default redirect policy applied to statically configured `allowed_origins`.
+    pub default_redirect_policy: RedirectPolicy,
+    /// Whether `data:` URLs are explicitly approved (defaults to `false` — fail-closed).
+    pub allow_data_urls: bool,
+    /// Static capabilities held by direct Rust library callers when no `ToolInvocation` envelope is used.
+    pub static_capabilities: BTreeSet<BrowserCapability>,
+}
+
+impl Default for BrowserSecurityPolicy {
+    fn default() -> Self {
+        let mut static_capabilities = BTreeSet::new();
+        static_capabilities.insert(BrowserCapability::BrowserNavigate);
+        Self {
+            allowed_origins: BTreeSet::new(),
+            default_redirect_policy: RedirectPolicy::SameOriginOnly,
+            allow_data_urls: false,
+            static_capabilities,
+        }
+    }
+}
+
+impl BrowserSecurityPolicy {
+    /// Create a fail-closed default policy (no origins allowed, `data:` denied, `BrowserEval` denied).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Authorize an `http://` or `https://` origin in the static policy allowlist.
+    pub fn with_allowed_origin(mut self, origin: &str) -> Result<Self, BrowserError> {
+        let Some(norm) = validate_navigation_url(origin, false)? else {
+            return Err(BrowserError::InvalidArgument(format!(
+                "expected http/https origin, got `{origin}`"
+            )));
+        };
+        self.allowed_origins.insert(norm);
+        Ok(self)
+    }
+
+    /// Configure the default [`RedirectPolicy`] for statically allowed origins.
+    pub fn with_redirect_policy(mut self, policy: RedirectPolicy) -> Self {
+        self.default_redirect_policy = policy;
+        self
+    }
+
+    /// Explicitly permit or forbid `data:` URLs (default `false`).
+    pub fn with_allow_data_urls(mut self, allow: bool) -> Self {
+        self.allow_data_urls = allow;
+        self
+    }
+
+    /// Explicitly grant `BrowserEval` on the static policy (used only when `ToolInvocation` does not carry its own capability set).
+    pub fn with_browser_eval(mut self, enabled: bool) -> Self {
+        if enabled {
+            self.static_capabilities
+                .insert(BrowserCapability::BrowserEval);
+        } else {
+            self.static_capabilities
+                .remove(&BrowserCapability::BrowserEval);
+        }
+        self
+    }
+
+    /// Collect all effective `(NormalizedOrigin, RedirectPolicy)` grants from static policy + OMS `CapabilitySpec`s.
+    fn collect_origin_grants(
+        &self,
+        granted_caps: &[CapabilitySpec],
+    ) -> Vec<(NormalizedOrigin, RedirectPolicy)> {
+        let mut out = Vec::new();
+
+        for cap in granted_caps {
+            if let CapabilitySpec::NetworkConnect {
+                origin,
+                protocol,
+                redirect_policy,
+            } = cap
+            {
+                if matches!(protocol, NetworkProtocol::Http | NetworkProtocol::Https) {
+                    if let Ok(Some(norm)) = validate_navigation_url(origin, false) {
+                        let proto_matches = (norm.scheme() == "http"
+                            && *protocol == NetworkProtocol::Http)
+                            || (norm.scheme() == "https" && *protocol == NetworkProtocol::Https);
+                        if proto_matches {
+                            out.push((norm, redirect_policy.clone()));
+                        }
+                    }
+                }
+            }
+        }
+
+        // If `granted_caps` explicitly supplied `NetworkConnect` capabilities, enforce the invocation's
+        // attenuated grant set strictly; otherwise fall back to the supervisor's configured `allowed_origins`.
+        let has_invocation_network_grants = granted_caps.iter().any(|c| {
+            matches!(
+                c,
+                CapabilitySpec::NetworkConnect {
+                    protocol: NetworkProtocol::Http | NetworkProtocol::Https,
+                    ..
+                }
+            )
+        });
+
+        if !has_invocation_network_grants {
+            for norm in &self.allowed_origins {
+                out.push((norm.clone(), self.default_redirect_policy.clone()));
+            }
+        }
+
+        out
+    }
+
+    /// Pre-flight check BEFORE sending `Page.navigate`:
+    /// 1. Rejects forbidden schemes & SSRF/cloud-metadata endpoints fail-closed.
+    /// 2. Checks that the target origin is explicitly authorized by `NetworkConnect`.
+    ///
+    /// Returns the authorized `(Option<NormalizedOrigin>, RedirectPolicy)` bound to this navigation.
+    pub fn authorize_initial_navigation(
+        &self,
+        raw_url: &str,
+        granted_caps: &[CapabilitySpec],
+    ) -> Result<(Option<NormalizedOrigin>, RedirectPolicy), BrowserError> {
+        let Some(target_origin) = validate_navigation_url(raw_url, self.allow_data_urls)? else {
+            // Approved `data:` URL has no network origin.
+            return Ok((None, RedirectPolicy::DenyAll));
+        };
+
+        let grants = self.collect_origin_grants(granted_caps);
+        if let Some((_, redirect_policy)) = grants.iter().find(|(o, _)| *o == target_origin) {
+            return Ok((Some(target_origin), redirect_policy.clone()));
+        }
+
+        Err(BrowserError::OriginNotGranted {
+            origin: target_origin.as_str().to_owned(),
+            url: raw_url.trim().to_owned(),
+        })
+    }
+
+    /// Re-verify every `Page.frameNavigated` event URL during navigation (RFC-0001 `B5`).
+    ///
+    /// If the page redirects to an SSRF endpoint, a forbidden scheme (`file://`, etc.), or
+    /// cross-origin to an ungranted domain, this returns `Err(BrowserError::RedirectOriginDenied)`
+    /// so the caller immediately closes/aborts the CDP target!
+    pub fn reauthorize_frame_navigated(
+        &self,
+        initial_origin: Option<&NormalizedOrigin>,
+        active_redirect_policy: &RedirectPolicy,
+        navigated_url: &str,
+        granted_caps: &[CapabilitySpec],
+    ) -> Result<Option<NormalizedOrigin>, BrowserError> {
+        let from_label = initial_origin
+            .map(NormalizedOrigin::as_str)
+            .unwrap_or("data:")
+            .to_owned();
+
+        // Allow harmless empty `about:blank` only when no initial origin existed.
+        if navigated_url.trim() == "about:blank" && initial_origin.is_none() {
+            return Ok(None);
+        }
+
+        let navigated_origin = match validate_navigation_url(navigated_url, self.allow_data_urls) {
+            Ok(Some(origin)) => origin,
+            Ok(None) => return Ok(None),
+            Err(err) => {
+                return Err(BrowserError::RedirectOriginDenied {
+                    from_origin: from_label,
+                    to_url: navigated_url.trim().to_owned(),
+                    reason: err.to_string(),
+                });
+            }
+        };
+
+        let Some(init_origin) = initial_origin else {
+            return Err(BrowserError::RedirectOriginDenied {
+                from_origin: from_label,
+                to_url: navigated_url.trim().to_owned(),
+                reason: "data:/blank document attempted cross-origin network navigation".to_owned(),
+            });
+        };
+
+        // Same-origin frame commit (`https://example.com/a` -> `https://example.com/b`).
+        if &navigated_origin == init_origin {
+            return Ok(Some(navigated_origin));
+        }
+
+        // Cross-origin redirect detected (`navigated_origin != init_origin`) — enforce RFC-0001 B5!
+        match active_redirect_policy {
+            RedirectPolicy::DenyAll => Err(BrowserError::RedirectOriginDenied {
+                from_origin: from_label,
+                to_url: navigated_url.trim().to_owned(),
+                reason: format!(
+                    "cross-origin redirect to `{}` denied by RedirectPolicy::DenyAll",
+                    navigated_origin.as_str()
+                ),
+            }),
+            RedirectPolicy::SameOriginOnly => {
+                // Under SameOriginOnly, check if the caller explicitly holds a separate NetworkConnect
+                // grant ONLY if static/invocation policy uses AllowListedOrigins; otherwise SameOriginOnly
+                // strictly refuses cross-origin hops!
+                Err(BrowserError::RedirectOriginDenied {
+                    from_origin: from_label,
+                    to_url: navigated_url.trim().to_owned(),
+                    reason: format!(
+                        "cross-origin redirect from `{}` to `{}` denied by RedirectPolicy::SameOriginOnly",
+                        init_origin.as_str(),
+                        navigated_origin.as_str()
+                    ),
+                })
+            }
+            RedirectPolicy::AllowListedOrigins { origins } => {
+                let explicitly_listed = origins.iter().any(|allowed| {
+                    NormalizedOrigin::parse(allowed)
+                        .map(|o| o == navigated_origin)
+                        .unwrap_or(false)
+                });
+                let grants = self.collect_origin_grants(granted_caps);
+                let granted_in_caps = grants.iter().any(|(o, _)| *o == navigated_origin);
+
+                if explicitly_listed && granted_in_caps {
+                    Ok(Some(navigated_origin))
+                } else {
+                    Err(BrowserError::RedirectOriginDenied {
+                        from_origin: from_label,
+                        to_url: navigated_url.trim().to_owned(),
+                        reason: format!(
+                            "cross-origin redirect target `{}` is not in AllowListedOrigins and NetworkConnect grants",
+                            navigated_origin.as_str()
+                        ),
+                    })
+                }
+            }
+        }
+    }
+
+    /// Enforce that `evaluate` (`Runtime.evaluate`) is explicitly authorized via `BrowserEval`.
+    ///
+    /// - When `granted_caps` is non-empty (standard OMS `ToolInvocation`), `granted_caps` MUST
+    ///   contain `CapabilitySpec::ProcessSpawn` including [`BROWSER_EVAL_CAPABILITY_HANDLE`] (`"browser-eval"`).
+    ///   Holding only `NetworkConnect` or `browser-navigate` fails closed!
+    /// - When `granted_caps` is empty, checks `self.static_capabilities.contains(&BrowserCapability::BrowserEval)`.
+    pub fn authorize_evaluate(&self, granted_caps: &[CapabilitySpec]) -> Result<(), BrowserError> {
+        let has_invocation_eval = granted_caps.iter().any(|cap| match cap {
+            CapabilitySpec::ProcessSpawn {
+                allowed_program_handles,
+                ..
+            } => allowed_program_handles
+                .iter()
+                .any(|h| h.as_str() == BROWSER_EVAL_CAPABILITY_HANDLE),
+            CapabilitySpec::Delegate { delegatable, .. } => delegatable.iter().any(|inner| {
+                matches!(
+                    inner,
+                    CapabilitySpec::ProcessSpawn {
+                        allowed_program_handles,
+                        ..
+                    } if allowed_program_handles
+                        .iter()
+                        .any(|h| h.as_str() == BROWSER_EVAL_CAPABILITY_HANDLE)
+                )
+            }),
+            _ => false,
+        });
+
+        if has_invocation_eval {
+            return Ok(());
+        }
+
+        if granted_caps.is_empty()
+            && self
+                .static_capabilities
+                .contains(&BrowserCapability::BrowserEval)
+        {
+            return Ok(());
+        }
+
+        Err(BrowserError::EvalCapabilityDenied {
+            reason: format!(
+                "`evaluate` requires explicit `{BROWSER_EVAL_CAPABILITY_HANDLE}` (`BrowserEval`) capability grant (`SchedulingClass::Exec`, `ApprovalSeverity::High`); caller only holds read/navigation authority"
+            ),
+        })
+    }
+}

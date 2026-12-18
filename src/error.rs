@@ -1,0 +1,86 @@
+//! Domain error types for `oms-tool-browser` (RFC-0001 v5 §4.3, B5).
+
+use oms_sdk::SdkError;
+use thiserror::Error;
+
+/// Typed errors emitted by the CDP client, SSRF/origin policy engine, ARIA snapshot
+/// compiler, and `BrowserSupervisor`.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum BrowserError {
+    /// Target URL matched an unconditional SSRF / cloud-metadata / link-local block rule.
+    #[error("[SsrfBlocked] blocked SSRF endpoint `{url}`: {reason}")]
+    SsrfBlocked { url: String, reason: String },
+
+    /// Target URL uses a forbidden or unapproved URI scheme (`file://`, `chrome://`, `devtools://`, `javascript:`, `data:`).
+    #[error("[SchemeDenied] refused URI scheme `{scheme}` for `{url}`")]
+    SchemeDenied { scheme: String, url: String },
+
+    /// Target URL origin is not granted by `NetworkConnect` capabilities.
+    #[error("[OriginNotGranted] origin `{origin}` is not authorized for `{url}`")]
+    OriginNotGranted { origin: String, url: String },
+
+    /// Mid-navigation or redirect `Page.frameNavigated` hopped to an ungranted or SSRF origin (RFC-0001 B5).
+    #[error("[RedirectOriginDenied] navigation from `{from_origin}` redirected to unauthorized URL `{to_url}`: {reason}")]
+    RedirectOriginDenied {
+        from_origin: String,
+        to_url: String,
+        reason: String,
+    },
+
+    /// `evaluate` action invoked without explicit `BrowserEval` capability grant.
+    #[error("[EvalCapabilityDenied] browser JavaScript evaluation denied: {reason}")]
+    EvalCapabilityDenied { reason: String },
+
+    /// `[ref=eN]` handle is missing or invalidated by a subsequent navigation/snapshot.
+    #[error("[StaleAriaRef] ARIA element handle `{aria_ref}` not found in active snapshot; capture a fresh `snapshot` first")]
+    StaleAriaRef { aria_ref: String },
+
+    /// Named browser tab does not exist in the current session.
+    #[error("[TabNotFound] managed browser tab `{tab_name}` is not open")]
+    TabNotFound { tab_name: String },
+
+    /// CDP JSON-RPC server returned a protocol error payload.
+    #[error("[CdpProtocol] CDP error (code={code:?}): {message}")]
+    CdpProtocol {
+        code: Option<i64>,
+        message: String,
+    },
+
+    /// WebSocket or CDP transport error.
+    #[error("[CdpTransport] {0}")]
+    CdpTransport(String),
+
+    /// Operation exceeded its deadline.
+    #[error("[Timeout] browser `{operation}` timed out after {timeout_ms}ms")]
+    Timeout { operation: String, timeout_ms: u64 },
+
+    /// Caller supplied malformed parameters or out-of-range coordinates.
+    #[error("[InvalidArgument] {0}")]
+    InvalidArgument(String),
+
+    /// Cooperative cancellation triggered.
+    #[error("[Cancelled] {0}")]
+    Cancelled(String),
+}
+
+impl From<BrowserError> for SdkError {
+    fn from(err: BrowserError) -> Self {
+        match &err {
+            BrowserError::SsrfBlocked { .. }
+            | BrowserError::SchemeDenied { .. }
+            | BrowserError::OriginNotGranted { .. }
+            | BrowserError::RedirectOriginDenied { .. }
+            | BrowserError::EvalCapabilityDenied { .. } => {
+                SdkError::CapabilityDenied(err.to_string())
+            }
+            BrowserError::TabNotFound { .. } | BrowserError::StaleAriaRef { .. } => {
+                SdkError::NotFound(err.to_string())
+            }
+            BrowserError::InvalidArgument(_) => SdkError::InvalidArgument(err.to_string()),
+            BrowserError::Cancelled(_) => SdkError::Cancelled(err.to_string()),
+            BrowserError::CdpProtocol { .. }
+            | BrowserError::CdpTransport(_)
+            | BrowserError::Timeout { .. } => SdkError::Internal(err.to_string()),
+        }
+    }
+}

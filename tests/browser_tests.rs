@@ -1,0 +1,1293 @@
+//! Integration & security tests for `oms-tool-browser`
+//! (RFC-0001 v5 §4.2, §4.3, §4.4 Slot 3, §6.2, §7 Phase 3, B5).
+
+#![forbid(unsafe_code)]
+
+use async_trait::async_trait;
+use base64::Engine as _;
+use futures_util::{SinkExt, StreamExt};
+use oms_confinement::{probe_confinement_support, spawn_confined, ConfinementPolicy};
+use oms_contracts::{
+    ApprovalSeverity, BranchId, CapabilitySpec, ConnectionEpoch, ContentBlock, ContractSlot,
+    LogicalCallId, ModuleManifest, ModuleTransport, NetworkProtocol, RedirectPolicy,
+    ResourceHandleId, SchedulingClass, SessionId, ToolInvocation, TrustClass, TurnId,
+};
+use oms_sdk::{
+    default_handshake_info, CancelSignal, HostCapProxy, HostFsListRequest, HostFsListResponse,
+    HostFsReadRequest, HostFsReadResponse, ProgressReporter, RpcToolClient, SdkError, Tool,
+    ToolExecutionContext,
+};
+use oms_tool_browser::{
+    classify_browser_action, compile_aria_snapshot, module_manifest_toml, parse_aria_ref_selector,
+    AriaElementBox, AriaSnapshotOptions, BrowserActionKind, BrowserError,
+    BrowserSecurityPolicy, BrowserSupervisor, BrowserTool, BrowserToolConfig, RawCdpAxNode,
+    RawCdpAxValue, BROWSER_EVALUATE_TOOL_ID, BROWSER_EVAL_CAPABILITY_HANDLE,
+    BROWSER_NAV_CAPABILITY_HANDLE, BROWSER_TOOL_ID, COORDINATE_SAFE_VIEWPORT_HEIGHT,
+    COORDINATE_SAFE_VIEWPORT_WIDTH, MODULE_ID,
+};
+use oms_wire::{WireDeadlines, WireLimits};
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::net::TcpListener;
+use tokio_tungstenite::tungstenite::Message;
+
+struct NoopHostProxy;
+
+#[async_trait]
+impl HostCapProxy for NoopHostProxy {
+    async fn fs_read(&self, _req: HostFsReadRequest) -> Result<HostFsReadResponse, SdkError> {
+        Err(SdkError::CapabilityDenied("unused in browser test".into()))
+    }
+
+    async fn fs_list(&self, _req: HostFsListRequest) -> Result<HostFsListResponse, SdkError> {
+        Err(SdkError::CapabilityDenied("unused in browser test".into()))
+    }
+}
+
+fn make_ctx(call_id: u64) -> ToolExecutionContext {
+    ToolExecutionContext {
+        host_caps: Arc::new(NoopHostProxy),
+        progress: ProgressReporter::noop(LogicalCallId::new(call_id)),
+        cancel: CancelSignal::never(),
+    }
+}
+
+fn make_invocation(
+    call_id: u64,
+    tool_id: &str,
+    args: Value,
+    granted_capabilities: Vec<CapabilitySpec>,
+) -> ToolInvocation {
+    ToolInvocation {
+        logical_call_id: LogicalCallId::new(call_id),
+        tool_id: tool_id.to_owned(),
+        arguments_json: args,
+        session_id: SessionId::initial(),
+        branch_id: BranchId::initial(),
+        turn_id: TurnId::initial(),
+        binding: None,
+        granted_capabilities,
+    }
+}
+
+fn nav_cap(origin: &str, protocol: NetworkProtocol, redirect_policy: RedirectPolicy) -> CapabilitySpec {
+    CapabilitySpec::NetworkConnect {
+        origin: origin.to_owned(),
+        protocol,
+        redirect_policy,
+    }
+}
+
+fn process_cap(handle: &str) -> CapabilitySpec {
+    CapabilitySpec::ProcessSpawn {
+        allowed_program_handles: vec![ResourceHandleId::new(handle).expect("valid handle")],
+        allow_network: true,
+    }
+}
+
+// ============================================================================
+// Mock Tokio `tokio-tungstenite` CDP Server
+// ============================================================================
+
+#[derive(Debug, Default)]
+struct MockCdpState {
+    commands: Vec<(String, Value)>,
+    open_targets: Vec<(String, String)>,
+    closed_targets: Vec<String>,
+    mouse_events: Vec<Value>,
+    key_events: Vec<Value>,
+    eval_expressions: Vec<String>,
+    /// Optional redirect sequence emitted after `Page.navigate`: list of `Page.frameNavigated` URLs.
+    redirect_chain_for_url: Vec<(String, Vec<String>)>,
+}
+
+struct MockCdpServer {
+    ws_url: String,
+    state: Arc<Mutex<MockCdpState>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl MockCdpServer {
+    async fn start() -> Self {
+        Self::start_with_redirects(Vec::new()).await
+    }
+
+    async fn start_with_redirects(redirect_chain_for_url: Vec<(String, Vec<String>)>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback mock CDP listener");
+        let addr = listener.local_addr().expect("local_addr");
+        let ws_url = format!("ws://127.0.0.1:{}/devtools/browser/mock", addr.port());
+
+        let state = Arc::new(Mutex::new(MockCdpState {
+            redirect_chain_for_url,
+            ..MockCdpState::default()
+        }));
+        let state_bg = Arc::clone(&state);
+
+        let task = tokio::spawn(async move {
+            let mut target_seq = 1u64;
+            while let Ok((tcp_stream, _)) = listener.accept().await {
+                let st = Arc::clone(&state_bg);
+                let my_seq_start = target_seq;
+                target_seq += 100;
+                tokio::spawn(async move {
+                    let Ok(ws) = tokio_tungstenite::accept_async(tcp_stream).await else {
+                        return;
+                    };
+                    let (mut sink, mut stream) = ws.split();
+                    let mut local_seq = my_seq_start;
+
+                    while let Some(Ok(msg)) = stream.next().await {
+                        let txt = match msg {
+                            Message::Text(t) => t.to_string(),
+                            Message::Binary(b) => {
+                                String::from_utf8(b.to_vec()).unwrap_or_default()
+                            }
+                            Message::Close(_) => break,
+                            _ => continue,
+                        };
+                        let Ok(req) = serde_json::from_str::<Value>(&txt) else {
+                            continue;
+                        };
+                        let id = req.get("id").and_then(Value::as_u64).unwrap_or(0);
+                        let method = req
+                            .get("method")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        let params = req.get("params").cloned().unwrap_or(Value::Null);
+                        let session_id = req
+                            .get("sessionId")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+
+                        let mut post_events: Vec<Value> = Vec::new();
+                        let result = {
+                            let mut guard = st.lock().expect("mock state lock");
+                            guard.commands.push((method.clone(), params.clone()));
+
+                            match method.as_str() {
+                                "Target.createTarget" => {
+                                    let tid = format!("target-{local_seq}");
+                                    local_seq += 1;
+                                    let u = params
+                                        .get("url")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("about:blank")
+                                        .to_owned();
+                                    guard.open_targets.push((tid.clone(), u));
+                                    json!({ "targetId": tid })
+                                }
+                                "Target.attachToTarget" => {
+                                    let tid = params
+                                        .get("targetId")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("target-1");
+                                    json!({ "sessionId": format!("sess-{tid}") })
+                                }
+                                "Target.getTargets" => {
+                                    let infos: Vec<Value> = guard
+                                        .open_targets
+                                        .iter()
+                                        .map(|(tid, u)| {
+                                            json!({
+                                                "targetId": tid,
+                                                "type": "page",
+                                                "title": "Mock Page",
+                                                "url": u,
+                                                "attached": true,
+                                            })
+                                        })
+                                        .collect();
+                                    json!({ "targetInfos": infos })
+                                }
+                                "Target.closeTarget" => {
+                                    let tid = params
+                                        .get("targetId")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_owned();
+                                    guard.open_targets.retain(|(id, _)| id != &tid);
+                                    guard.closed_targets.push(tid);
+                                    json!({ "success": true })
+                                }
+                                "Page.enable"
+                                | "Page.stopLoading"
+                                | "Emulation.setDeviceMetricsOverride" => json!({}),
+                                "Page.navigate" => {
+                                    let u = params
+                                        .get("url")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_owned();
+                                    let hops = guard
+                                        .redirect_chain_for_url
+                                        .iter()
+                                        .find(|(trigger, _)| trigger == &u)
+                                        .map(|(_, chain)| chain.clone())
+                                        .unwrap_or_else(|| vec![u.clone()]);
+
+                                    for hop_url in hops {
+                                        let mut ev = json!({
+                                            "method": "Page.frameNavigated",
+                                            "params": {
+                                                "frame": {
+                                                    "id": "frame-main",
+                                                    "url": hop_url,
+                                                }
+                                            }
+                                        });
+                                        if let Some(sid) = &session_id {
+                                            ev["sessionId"] = Value::String(sid.clone());
+                                        }
+                                        post_events.push(ev);
+                                    }
+                                    let mut load_ev = json!({
+                                        "method": "Page.loadEventFired",
+                                        "params": { "timestamp": 1.0 }
+                                    });
+                                    if let Some(sid) = &session_id {
+                                        load_ev["sessionId"] = Value::String(sid.clone());
+                                    }
+                                    post_events.push(load_ev);
+                                    json!({ "frameId": "frame-main" })
+                                }
+                                "Accessibility.getFullAXTree" => {
+                                    json!({
+                                        "nodes": [
+                                            {
+                                                "nodeId": "1",
+                                                "ignored": false,
+                                                "role": { "type": "role", "value": "RootWebArea" },
+                                                "name": { "type": "computedString", "value": "OMS Portal" },
+                                                "childIds": ["2", "3"]
+                                            },
+                                            {
+                                                "nodeId": "2",
+                                                "parentId": "1",
+                                                "ignored": false,
+                                                "role": { "type": "role", "value": "heading" },
+                                                "name": { "type": "computedString", "value": "Welcome Back" },
+                                                "properties": [
+                                                    { "name": "level", "value": { "type": "integer", "value": 1 } }
+                                                ],
+                                                "childIds": []
+                                            },
+                                            {
+                                                "nodeId": "3",
+                                                "parentId": "1",
+                                                "ignored": true,
+                                                "role": { "type": "role", "value": "GenericContainer" },
+                                                "childIds": ["4", "5"]
+                                            },
+                                            {
+                                                "nodeId": "4",
+                                                "parentId": "3",
+                                                "ignored": false,
+                                                "role": { "type": "role", "value": "button" },
+                                                "name": { "type": "computedString", "value": "Sign In" },
+                                                "backendDOMNodeId": 101,
+                                                "childIds": []
+                                            },
+                                            {
+                                                "nodeId": "5",
+                                                "parentId": "3",
+                                                "ignored": false,
+                                                "role": { "type": "role", "value": "textbox" },
+                                                "name": { "type": "computedString", "value": "Email Address" },
+                                                "value": { "type": "string", "value": "" },
+                                                "backendDOMNodeId": 102,
+                                                "properties": [
+                                                    { "name": "focused", "value": { "type": "boolean", "value": true } }
+                                                ],
+                                                "childIds": []
+                                            }
+                                        ]
+                                    })
+                                }
+                                "DOM.resolveNode" => {
+                                    let bid = params
+                                        .get("backendNodeId")
+                                        .and_then(Value::as_i64)
+                                        .unwrap_or(0);
+                                    json!({
+                                        "object": {
+                                            "type": "object",
+                                            "subtype": "node",
+                                            "className": "HTMLElement",
+                                            "objectId": format!("obj-{bid}")
+                                        }
+                                    })
+                                }
+                                "DOM.getBoxModel" => {
+                                    let bid = params
+                                        .get("backendNodeId")
+                                        .and_then(Value::as_i64)
+                                        .unwrap_or(0);
+                                    if bid == 101 {
+                                        // Button at (200, 300) size 100x40 -> center (250, 320)
+                                        json!({
+                                            "model": {
+                                                "content": [200.0, 300.0, 300.0, 300.0, 300.0, 340.0, 200.0, 340.0]
+                                            }
+                                        })
+                                    } else {
+                                        // Textbox at (200, 220) size 240x36 -> center (320, 238)
+                                        json!({
+                                            "model": {
+                                                "content": [200.0, 220.0, 440.0, 220.0, 440.0, 256.0, 200.0, 256.0]
+                                            }
+                                        })
+                                    }
+                                }
+                                "Input.dispatchMouseEvent" => {
+                                    guard.mouse_events.push(params);
+                                    json!({})
+                                }
+                                "Input.dispatchKeyEvent" => {
+                                    guard.key_events.push(params);
+                                    json!({})
+                                }
+                                "Runtime.evaluate" => {
+                                    let expr = params
+                                        .get("expression")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_owned();
+                                    guard.eval_expressions.push(expr.clone());
+                                    json!({
+                                        "result": {
+                                            "type": "string",
+                                            "value": format!("eval-ok:{expr}")
+                                        }
+                                    })
+                                }
+                                "Page.captureScreenshot" => {
+                                    // Deterministic PNG header bytes encoded as base64
+                                    let fake_png = b"\x89PNG\r\n\x1a\nmock-coordinate-safe-1280x896-frame";
+                                    let b64 = base64::engine::general_purpose::STANDARD
+                                        .encode(fake_png);
+                                    json!({ "data": b64 })
+                                }
+                                _ => json!({}),
+                            }
+                        };
+
+                        let mut resp = json!({
+                            "id": id,
+                            "result": result,
+                        });
+                        if let Some(sid) = &session_id {
+                            resp["sessionId"] = Value::String(sid.clone());
+                        }
+                        if sink
+                            .send(Message::Text(resp.to_string().into()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                        for ev in post_events {
+                            if sink
+                                .send(Message::Text(ev.to_string().into()))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        Self {
+            ws_url,
+            state,
+            task,
+        }
+    }
+}
+
+impl Drop for MockCdpServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+#[test]
+fn manifest_validates_against_oms_contracts_schema() {
+    let manifest =
+        ModuleManifest::from_toml_str(module_manifest_toml()).expect("oms-module.toml must parse");
+    assert_eq!(manifest.module_id.as_str(), MODULE_ID);
+    assert_eq!(manifest.transport, ModuleTransport::NativeRpcStdio);
+    assert_eq!(manifest.trust_class, TrustClass::ConfinedNative);
+    assert_eq!(manifest.interfaces.len(), 1);
+    assert_eq!(manifest.interfaces[0].slot, ContractSlot::Tool);
+}
+
+#[tokio::test]
+async fn full_cdp_lifecycle_open_navigate_snapshot_click_fill_press_screenshot_mode_close() {
+    let server = MockCdpServer::start().await;
+    let policy = BrowserSecurityPolicy::new()
+        .with_allowed_origin("https://portal.example.com")
+        .expect("valid origin");
+    let config = BrowserToolConfig::new(&server.ws_url).with_policy(policy);
+    let tool = BrowserTool::new(config);
+
+    let caps = vec![
+        nav_cap(
+            "https://portal.example.com",
+            NetworkProtocol::Https,
+            RedirectPolicy::SameOriginOnly,
+        ),
+        process_cap(BROWSER_NAV_CAPABILITY_HANDLE),
+    ];
+
+    // 1. Open tab (oversized viewport 2560x1600 must clamp to coordinate-safe <= 1280x896!)
+    let open_out = tool
+        .execute(
+            make_invocation(
+                1,
+                BROWSER_TOOL_ID,
+                json!({
+                    "action": "open",
+                    "name": "main",
+                    "viewport": { "width": 2560, "height": 1600 }
+                }),
+                caps.clone(),
+            ),
+            make_ctx(1),
+        )
+        .await
+        .expect("open must succeed");
+    assert!(!open_out.is_error);
+    assert_eq!(open_out.details_json["viewport"]["width"], 1280);
+    assert_eq!(open_out.details_json["viewport"]["height"], 800);
+
+    // 2. Navigate to granted origin
+    let nav_out = tool
+        .execute(
+            make_invocation(
+                2,
+                BROWSER_TOOL_ID,
+                json!({
+                    "action": "navigate",
+                    "name": "main",
+                    "url": "https://portal.example.com/login"
+                }),
+                caps.clone(),
+            ),
+            make_ctx(2),
+        )
+        .await
+        .expect("navigate must succeed");
+    assert_eq!(
+        nav_out.details_json["url"],
+        "https://portal.example.com/login"
+    );
+
+    // 3. Snapshot -> hierarchical ARIA YAML/markdown with [ref=e1] button & [ref=e2] textbox + readable summary
+    let snap_out = tool
+        .execute(
+            make_invocation(
+                3,
+                BROWSER_TOOL_ID,
+                json!({ "action": "snapshot", "name": "main" }),
+                caps.clone(),
+            ),
+            make_ctx(3),
+        )
+        .await
+        .expect("snapshot must succeed");
+
+    let aria_tree = snap_out.details_json["aria_tree"]
+        .as_str()
+        .expect("aria_tree string");
+    let summary = snap_out.details_json["readable_summary"]
+        .as_str()
+        .expect("readable_summary string");
+    assert!(
+        aria_tree.contains("- document \"OMS Portal\":"),
+        "got:\n{aria_tree}"
+    );
+    assert!(
+        aria_tree.contains("- heading \"Welcome Back\" [level=1]"),
+        "got:\n{aria_tree}"
+    );
+    assert!(
+        aria_tree.contains("- button \"Sign In\" [ref=e1]"),
+        "got:\n{aria_tree}"
+    );
+    assert!(
+        aria_tree.contains("- textbox \"Email Address\" [ref=e2] [focused]"),
+        "got:\n{aria_tree}"
+    );
+    assert!(summary.contains("# Welcome Back"), "summary:\n{summary}");
+    assert!(
+        summary.contains("[ref=e1] button \"Sign In\""),
+        "summary:\n{summary}"
+    );
+
+    // 4. Click by [ref=e1] -> resolves backendDOMNodeId 101, box center (250, 320), dispatches mouse events
+    let click_out = tool
+        .execute(
+            make_invocation(
+                4,
+                BROWSER_TOOL_ID,
+                json!({ "action": "click", "name": "main", "ref": "e1" }),
+                caps.clone(),
+            ),
+            make_ctx(4),
+        )
+        .await
+        .expect("click by ref=e1 must succeed");
+    assert_eq!(click_out.details_json["ref"], "e1");
+    assert_eq!(click_out.details_json["x"], 250.0);
+    assert_eq!(click_out.details_json["y"], 320.0);
+
+    // 5. Fill [ref=e2] + Press Enter
+    let fill_out = tool
+        .execute(
+            make_invocation(
+                5,
+                BROWSER_TOOL_ID,
+                json!({
+                    "action": "fill",
+                    "name": "main",
+                    "ref": "e2",
+                    "value": "hi@oms.dev"
+                }),
+                caps.clone(),
+            ),
+            make_ctx(5),
+        )
+        .await
+        .expect("fill ref=e2 must succeed");
+    assert_eq!(fill_out.details_json["filled_chars"], 10);
+
+    let press_out = tool
+        .execute(
+            make_invocation(
+                6,
+                BROWSER_TOOL_ID,
+                json!({ "action": "press", "name": "main", "key": "Enter" }),
+                caps.clone(),
+            ),
+            make_ctx(6),
+        )
+        .await
+        .expect("press Enter must succeed");
+    assert_eq!(press_out.details_json["key"], "Enter");
+
+    // 5b. Coordinate click + `type` action
+    let coord_click = tool
+        .execute(
+            make_invocation(
+                61,
+                BROWSER_TOOL_ID,
+                json!({ "action": "click", "name": "main", "x": 320.0, "y": 238.0 }),
+                caps.clone(),
+            ),
+            make_ctx(61),
+        )
+        .await
+        .expect("click by coordinates must succeed");
+    assert_eq!(coord_click.details_json["x"], 320.0);
+    assert_eq!(coord_click.details_json["y"], 238.0);
+
+    let type_out = tool
+        .execute(
+            make_invocation(
+                62,
+                BROWSER_TOOL_ID,
+                json!({ "action": "type", "name": "main", "ref": "e2", "text": "+tag" }),
+                caps.clone(),
+            ),
+            make_ctx(62),
+        )
+        .await
+        .expect("type action must succeed");
+    assert_eq!(type_out.details_json["typed_chars"], 4);
+
+    // 6. Screenshot (coordinate-safe <= 1280x896)
+    let shot_out = tool
+        .execute(
+            make_invocation(
+                7,
+                BROWSER_TOOL_ID,
+                json!({ "action": "screenshot", "name": "main" }),
+                caps.clone(),
+            ),
+            make_ctx(7),
+        )
+        .await
+        .expect("screenshot must succeed");
+    assert_eq!(shot_out.details_json["coordinate_safe"], true);
+    assert!(
+        shot_out.details_json["width"].as_u64().unwrap()
+            <= u64::from(COORDINATE_SAFE_VIEWPORT_WIDTH)
+    );
+    assert!(
+        shot_out.details_json["height"].as_u64().unwrap()
+            <= u64::from(COORDINATE_SAFE_VIEWPORT_HEIGHT)
+    );
+    assert_eq!(shot_out.details_json["media_type"], "image/png");
+
+    // 7. Tabs + Mode switch (`headless` -> `visible` drops managed headless tabs matching upstream `applyBrowserModeChange`)
+    let tabs_out = tool
+        .execute(
+            make_invocation(8, BROWSER_TOOL_ID, json!({ "action": "tabs" }), caps.clone()),
+            make_ctx(8),
+        )
+        .await
+        .expect("tabs must succeed");
+    assert_eq!(
+        tabs_out.details_json["managed_tabs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let mode_out = tool
+        .execute(
+            make_invocation(
+                9,
+                BROWSER_TOOL_ID,
+                json!({ "action": "mode", "mode": "visible" }),
+                caps.clone(),
+            ),
+            make_ctx(9),
+        )
+        .await
+        .expect("mode change must succeed");
+    assert_eq!(mode_out.details_json["previous_mode"], "headless");
+    assert_eq!(mode_out.details_json["current_mode"], "visible");
+    assert_eq!(mode_out.details_json["dropped_tabs"], json!(["main"]));
+
+    // 8. Re-open in visible mode and close cleanly
+    let reopen = tool
+        .execute(
+            make_invocation(
+                10,
+                BROWSER_TOOL_ID,
+                json!({ "action": "open", "name": "vis" }),
+                caps.clone(),
+            ),
+            make_ctx(10),
+        )
+        .await
+        .expect("reopen in visible mode");
+    assert_eq!(reopen.details_json["mode"], "visible");
+    assert_eq!(
+        reopen.details_json["viewport"]["width"],
+        COORDINATE_SAFE_VIEWPORT_WIDTH
+    );
+    assert_eq!(
+        reopen.details_json["viewport"]["height"],
+        COORDINATE_SAFE_VIEWPORT_HEIGHT
+    );
+
+    let close_out = tool
+        .execute(
+            make_invocation(
+                11,
+                BROWSER_TOOL_ID,
+                json!({ "action": "close", "name": "vis" }),
+                caps,
+            ),
+            make_ctx(11),
+        )
+        .await
+        .expect("close tab");
+    assert_eq!(close_out.details_json["closed_tabs"], json!(["vis"]));
+
+    let guard = server.state.lock().expect("mock state");
+    assert!(guard.mouse_events.len() >= 6);
+    assert!(!guard.key_events.is_empty());
+}
+
+#[tokio::test]
+async fn ssrf_cloud_metadata_and_forbidden_schemes_rejected_fail_closed_before_page_navigate() {
+    let server = MockCdpServer::start().await;
+    let config = BrowserToolConfig::new(&server.ws_url);
+    let mut supervisor = BrowserSupervisor::new(config);
+
+    // Open a blank tab first.
+    supervisor
+        .open_tab(Some("main"), None, None, None, &[])
+        .await
+        .expect("open blank tab");
+
+    let blocked_urls = [
+        "http://169.254.169.254/latest/meta-data/",
+        "http://169.254.170.2/v2/credentials",
+        "http://100.100.100.200/latest/meta-data/",
+        "http://metadata.google.internal/computeMetadata/v1/",
+        "http://[fd00:ec2::254]/latest/meta-data/",
+        "http://[fe80::1]/admin",
+        "http://[::ffff:169.254.169.254]/latest/meta-data/",
+        "http://0.0.0.0:8080/",
+        "http://[::]:8080/",
+        "file:///etc/passwd",
+        "chrome://settings",
+        "devtools://devtools/bundled/inspector.html",
+        "javascript:alert(document.cookie)",
+        "data:text/html,<script>alert(1)</script>",
+    ];
+
+    for bad_url in blocked_urls {
+        // Even if a caller maliciously passes a matching NetworkConnect string, SSRF & scheme
+        // filters MUST reject fail-closed before `Page.navigate`!
+        let bogus_grant = vec![nav_cap(
+            bad_url,
+            NetworkProtocol::Http,
+            RedirectPolicy::SameOriginOnly,
+        )];
+        let err = supervisor
+            .navigate_tab(Some("main"), bad_url, &bogus_grant)
+            .await
+            .expect_err(&format!("`{bad_url}` MUST be rejected fail-closed"));
+        assert!(
+            matches!(
+                err,
+                BrowserError::SsrfBlocked { .. } | BrowserError::SchemeDenied { .. }
+            ),
+            "unexpected error variant for `{bad_url}`: {err:?}"
+        );
+    }
+
+    // Verify ZERO `Page.navigate` commands were ever transmitted over the CDP WebSocket!
+    let guard = server.state.lock().expect("mock state");
+    let nav_count = guard
+        .commands
+        .iter()
+        .filter(|(m, _)| m == "Page.navigate")
+        .count();
+    assert_eq!(
+        nav_count, 0,
+        "SSRF and forbidden schemes must be rejected BEFORE sending Page.navigate"
+    );
+}
+
+#[tokio::test]
+async fn ungranted_origin_rejected_before_page_navigate() {
+    let server = MockCdpServer::start().await;
+    let policy = BrowserSecurityPolicy::new()
+        .with_allowed_origin("https://allowed.example.com")
+        .expect("allowed origin");
+    let mut supervisor =
+        BrowserSupervisor::new(BrowserToolConfig::new(&server.ws_url).with_policy(policy));
+
+    supervisor
+        .open_tab(Some("main"), None, None, None, &[])
+        .await
+        .expect("open blank tab");
+
+    let err = supervisor
+        .navigate_tab(Some("main"), "https://ungranted.example.org/secret", &[])
+        .await
+        .expect_err("ungranted origin must be denied");
+    assert!(matches!(err, BrowserError::OriginNotGranted { .. }));
+
+    let guard = server.state.lock().expect("mock state");
+    let nav_count = guard
+        .commands
+        .iter()
+        .filter(|(m, _)| m == "Page.navigate")
+        .count();
+    assert_eq!(nav_count, 0);
+}
+
+#[tokio::test]
+async fn cross_origin_frame_navigated_redirect_triggers_redirect_origin_denied_and_closes_target_b5() {
+    let server = MockCdpServer::start_with_redirects(vec![
+        (
+            "https://trusted.example.com/start".to_owned(),
+            vec![
+                "https://trusted.example.com/start".to_owned(),
+                "https://evil-redirect.example.net/phish".to_owned(),
+            ],
+        ),
+        (
+            "https://trusted.example.com/ssrf-hop".to_owned(),
+            vec![
+                "https://trusted.example.com/ssrf-hop".to_owned(),
+                "http://169.254.169.254/latest/meta-data/iam".to_owned(),
+            ],
+        ),
+    ])
+    .await;
+
+    let policy = BrowserSecurityPolicy::new()
+        .with_allowed_origin("https://trusted.example.com")
+        .expect("valid origin");
+    let mut supervisor =
+        BrowserSupervisor::new(BrowserToolConfig::new(&server.ws_url).with_policy(policy));
+
+    // Case A: Cross-origin redirect to ungranted external domain
+    let opened = supervisor
+        .open_tab(Some("tab1"), None, None, None, &[])
+        .await
+        .expect("open tab1");
+
+    let err = supervisor
+        .navigate_tab(Some("tab1"), "https://trusted.example.com/start", &[])
+        .await
+        .expect_err("cross-origin redirect to ungranted domain must fail closed (B5)");
+    assert!(
+        matches!(err, BrowserError::RedirectOriginDenied { .. }),
+        "expected RedirectOriginDenied, got {err:?}"
+    );
+
+    // Verify target was immediately closed on the CDP server and dropped from supervisor!
+    {
+        let guard = server.state.lock().expect("mock state");
+        assert!(
+            guard.closed_targets.contains(&opened.target_id),
+            "compromised target `{}` must be closed immediately on RedirectOriginDenied",
+            opened.target_id
+        );
+    }
+    let (managed, _) = supervisor.list_tabs().await.expect("list_tabs");
+    assert!(managed.is_empty(), "aborted tab must be removed");
+
+    // Case B: Mid-navigation redirect to cloud metadata SSRF endpoint `169.254.169.254`
+    let opened2 = supervisor
+        .open_tab(Some("tab2"), None, None, None, &[])
+        .await
+        .expect("open tab2");
+    let err2 = supervisor
+        .navigate_tab(Some("tab2"), "https://trusted.example.com/ssrf-hop", &[])
+        .await
+        .expect_err("redirect to 169.254.169.254 must fail closed (B5)");
+    assert!(matches!(err2, BrowserError::RedirectOriginDenied { .. }));
+    {
+        let guard = server.state.lock().expect("mock state");
+        assert!(guard.closed_targets.contains(&opened2.target_id));
+    }
+}
+
+#[tokio::test]
+async fn allowlisted_cross_origin_redirect_succeeds_only_when_explicitly_authorized() {
+    let server = MockCdpServer::start_with_redirects(vec![(
+        "https://app.example.com/dashboard".to_owned(),
+        vec![
+            "https://app.example.com/dashboard".to_owned(),
+            "https://sso.example.com/oauth/authorize".to_owned(),
+        ],
+    )])
+    .await;
+
+    let mut supervisor = BrowserSupervisor::new(BrowserToolConfig::new(&server.ws_url));
+    let caps = vec![
+        nav_cap(
+            "https://app.example.com",
+            NetworkProtocol::Https,
+            RedirectPolicy::AllowListedOrigins {
+                origins: vec!["https://sso.example.com".to_owned()],
+            },
+        ),
+        nav_cap(
+            "https://sso.example.com",
+            NetworkProtocol::Https,
+            RedirectPolicy::SameOriginOnly,
+        ),
+    ];
+
+    supervisor
+        .open_tab(Some("sso"), None, None, None, &caps)
+        .await
+        .expect("open tab");
+    let summary = supervisor
+        .navigate_tab(Some("sso"), "https://app.example.com/dashboard", &caps)
+        .await
+        .expect("explicitly allowlisted + granted SSO redirect must succeed");
+    assert_eq!(summary.url, "https://sso.example.com/oauth/authorize");
+    assert_eq!(summary.origin.as_deref(), Some("https://sso.example.com"));
+}
+
+#[tokio::test]
+async fn evaluate_denied_without_browser_eval_and_allowed_when_explicitly_granted() {
+    let authority = classify_browser_action(BrowserActionKind::Evaluate);
+    assert_eq!(authority.scheduling_class, SchedulingClass::Exec);
+    assert_eq!(authority.approval_severity, ApprovalSeverity::High);
+    assert!(authority.requires_browser_eval);
+
+    let server = MockCdpServer::start().await;
+    let tool = BrowserTool::new(BrowserToolConfig::new(&server.ws_url));
+
+    let read_nav_only_caps = vec![
+        nav_cap(
+            "https://portal.example.com",
+            NetworkProtocol::Https,
+            RedirectPolicy::SameOriginOnly,
+        ),
+        process_cap(BROWSER_NAV_CAPABILITY_HANDLE),
+    ];
+
+    tool.execute(
+        make_invocation(
+            1,
+            BROWSER_TOOL_ID,
+            json!({
+                "action": "open",
+                "name": "main",
+                "url": "https://portal.example.com/"
+            }),
+            read_nav_only_caps.clone(),
+        ),
+        make_ctx(1),
+    )
+    .await
+    .expect("open with nav capability");
+
+    // 1. `evaluate` with only read/navigation capability MUST be denied fail-closed!
+    let denied = tool
+        .execute(
+            make_invocation(
+                2,
+                BROWSER_TOOL_ID,
+                json!({
+                    "action": "evaluate",
+                    "name": "main",
+                    "expression": "document.title"
+                }),
+                read_nav_only_caps,
+            ),
+            make_ctx(2),
+        )
+        .await
+        .expect_err("evaluate without BrowserEval must fail closed");
+    assert!(
+        matches!(&denied, SdkError::CapabilityDenied(msg) if msg.contains("EvalCapabilityDenied")),
+        "got: {denied:?}"
+    );
+    assert!(
+        server
+            .state
+            .lock()
+            .unwrap()
+            .eval_expressions
+            .is_empty(),
+        "Runtime.evaluate must NOT be sent when BrowserEval is missing"
+    );
+
+    // 2. Granting explicit `browser-eval` unlocks `evaluate`!
+    let eval_caps = vec![process_cap(BROWSER_EVAL_CAPABILITY_HANDLE)];
+    let ok = tool
+        .execute(
+            make_invocation(
+                3,
+                BROWSER_TOOL_ID,
+                json!({
+                    "action": "evaluate",
+                    "name": "main",
+                    "expression": "document.title"
+                }),
+                eval_caps,
+            ),
+            make_ctx(3),
+        )
+        .await
+        .expect("evaluate with explicit BrowserEval capability must succeed");
+    assert_eq!(ok.details_json["value"], "eval-ok:document.title");
+}
+
+#[test]
+fn aria_snapshot_compiler_and_ref_selector_formats() {
+    assert_eq!(parse_aria_ref_selector("e1").as_deref(), Some("e1"));
+    assert_eq!(parse_aria_ref_selector("@e12").as_deref(), Some("e12"));
+    assert_eq!(
+        parse_aria_ref_selector("aria-ref=e3").as_deref(),
+        Some("e3")
+    );
+    assert_eq!(
+        parse_aria_ref_selector("aria-ref/e4").as_deref(),
+        Some("e4")
+    );
+    assert_eq!(parse_aria_ref_selector("ariaref/e5").as_deref(), Some("e5"));
+    assert_eq!(parse_aria_ref_selector("[ref=e6]").as_deref(), Some("e6"));
+    assert_eq!(parse_aria_ref_selector("div.button"), None);
+
+    let nodes = vec![
+        RawCdpAxNode {
+            node_id: "root".to_owned(),
+            parent_id: None,
+            ignored: false,
+            role: Some(RawCdpAxValue {
+                value_type: "role".to_owned(),
+                value: json!("RootWebArea"),
+            }),
+            name: Some(RawCdpAxValue {
+                value_type: "string".to_owned(),
+                value: json!("Docs"),
+            }),
+            description: None,
+            value: None,
+            properties: Vec::new(),
+            child_ids: vec!["wrap".to_owned(), "para".to_owned()],
+            backend_dom_node_id: Some(1),
+            bounds: None,
+        },
+        RawCdpAxNode {
+            node_id: "wrap".to_owned(),
+            parent_id: Some("root".to_owned()),
+            ignored: false,
+            role: Some(RawCdpAxValue {
+                value_type: "role".to_owned(),
+                value: json!("generic"),
+            }),
+            name: None,
+            description: None,
+            value: None,
+            properties: Vec::new(),
+            child_ids: vec!["lnk".to_owned()],
+            backend_dom_node_id: None,
+            bounds: None,
+        },
+        RawCdpAxNode {
+            node_id: "lnk".to_owned(),
+            parent_id: Some("wrap".to_owned()),
+            ignored: false,
+            role: Some(RawCdpAxValue {
+                value_type: "role".to_owned(),
+                value: json!("link"),
+            }),
+            name: Some(RawCdpAxValue {
+                value_type: "string".to_owned(),
+                value: json!("Read RFC"),
+            }),
+            description: None,
+            value: None,
+            properties: Vec::new(),
+            child_ids: Vec::new(),
+            backend_dom_node_id: Some(42),
+            bounds: Some(AriaElementBox {
+                x: 10.0,
+                y: 20.0,
+                width: 100.0,
+                height: 30.0,
+            }),
+        },
+        RawCdpAxNode {
+            node_id: "para".to_owned(),
+            parent_id: Some("root".to_owned()),
+            ignored: false,
+            role: Some(RawCdpAxValue {
+                value_type: "role".to_owned(),
+                value: json!("paragraph"),
+            }),
+            name: Some(RawCdpAxValue {
+                value_type: "string".to_owned(),
+                value: json!("Pure static paragraph"),
+            }),
+            description: None,
+            value: None,
+            properties: Vec::new(),
+            child_ids: Vec::new(),
+            backend_dom_node_id: None,
+            bounds: None,
+        },
+    ];
+
+    let compact_interactive = compile_aria_snapshot(
+        &nodes,
+        AriaSnapshotOptions {
+            interactive_only: true,
+            compact: true,
+            max_depth: None,
+        },
+    );
+    assert_eq!(compact_interactive.interactive_count, 1);
+    assert!(compact_interactive.aria_tree.contains("- link \"Read RFC\" [ref=e1]"));
+    assert!(!compact_interactive.aria_tree.contains("Pure static paragraph"));
+    assert!(!compact_interactive.aria_tree.contains("- generic"));
+}
+
+#[tokio::test]
+async fn confined_protobuf_stdio_rpc_roundtrip_over_binary() {
+    let server = MockCdpServer::start().await;
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_oms-tool-browser"));
+    let args = [
+        "--connection-epoch",
+        "7",
+        "--cdp-ws-url",
+        server.ws_url.as_str(),
+        "--allow-origin",
+        "https://portal.example.com",
+    ];
+
+    let limits = WireLimits::default();
+    let host_info = default_handshake_info(
+        "oms-browser-test-host",
+        "0.1.0",
+        TrustClass::TrustedStatic,
+        &[ContractSlot::Tool],
+        &limits,
+    );
+
+    // Run inside full Linux Landlock + seccomp-BPF OS confinement when supported on this kernel!
+    let mut confined_child = if probe_confinement_support().is_ok() {
+        let policy = ConfinementPolicy::new(&bin, "oms-tool-browser-rpc-test")
+            .with_allow_network(true);
+        Some(spawn_confined(&policy, args).expect("spawn confined oms-tool-browser"))
+    } else {
+        None
+    };
+
+    let mut plain_child = if confined_child.is_none() {
+        Some(
+            tokio::process::Command::new(&bin)
+                .args(args)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .expect("spawn oms-tool-browser"),
+        )
+    } else {
+        None
+    };
+
+    let client = if let Some(c) = &mut confined_child {
+        RpcToolClient::connect(
+            c.take_stdout().expect("stdout"),
+            c.take_stdin().expect("stdin"),
+            ConnectionEpoch::new(7),
+            host_info,
+            Arc::new(NoopHostProxy),
+            limits,
+            WireDeadlines::default(),
+        )
+        .await
+        .expect("confined RPC handshake must succeed")
+    } else {
+        RpcToolClient::from_child(
+            plain_child.as_mut().unwrap(),
+            ConnectionEpoch::new(7),
+            host_info,
+            Arc::new(NoopHostProxy),
+            limits,
+            WireDeadlines::default(),
+        )
+        .await
+        .expect("RPC handshake must succeed")
+    };
+
+    assert_eq!(client.peer_info().module_id, MODULE_ID);
+
+    let tools = client.list_tools().await.expect("list_tools");
+    assert_eq!(tools.len(), 2);
+    let eval_desc = tools
+        .iter()
+        .find(|d| d.tool_id == BROWSER_EVALUATE_TOOL_ID)
+        .expect("browser_evaluate tool advertised");
+    assert_eq!(eval_desc.scheduling_class, SchedulingClass::Exec);
+    assert_eq!(eval_desc.approval_severity, ApprovalSeverity::High);
+
+    let nav_grants = vec![
+        nav_cap(
+            "https://portal.example.com",
+            NetworkProtocol::Https,
+            RedirectPolicy::SameOriginOnly,
+        ),
+        process_cap(BROWSER_NAV_CAPABILITY_HANDLE),
+    ];
+
+    // Open + navigate + snapshot + click over confined Protobuf stdio RPC!
+    let open_res = client
+        .invoke_tool(make_invocation(
+            100,
+            BROWSER_TOOL_ID,
+            json!({
+                "action": "open",
+                "name": "rpc",
+                "url": "https://portal.example.com/app"
+            }),
+            nav_grants.clone(),
+        ))
+        .await
+        .expect("RPC open+navigate must succeed");
+    assert!(!open_res.is_error);
+    assert!(matches!(
+        &open_res.content_blocks[0],
+        ContentBlock::Text { text } if text.contains("https://portal.example.com/app")
+    ));
+
+    let snap_res = client
+        .invoke_tool(make_invocation(
+            101,
+            BROWSER_TOOL_ID,
+            json!({ "action": "snapshot", "name": "rpc" }),
+            nav_grants.clone(),
+        ))
+        .await
+        .expect("RPC snapshot must succeed");
+    assert_eq!(snap_res.details_json["interactive_count"], 2);
+
+    let click_res = client
+        .invoke_tool(make_invocation(
+            102,
+            BROWSER_TOOL_ID,
+            json!({ "action": "click", "name": "rpc", "ref": "e1" }),
+            nav_grants.clone(),
+        ))
+        .await
+        .expect("RPC click ref=e1 must succeed");
+    assert_eq!(click_res.details_json["ref"], "e1");
+
+    // Verify `evaluate` over RPC is rejected when caller lacks `browser-eval`!
+    let eval_err = client
+        .invoke_tool(make_invocation(
+            103,
+            BROWSER_EVALUATE_TOOL_ID,
+            json!({ "name": "rpc", "expression": "1 + 1" }),
+            nav_grants.clone(),
+        ))
+        .await
+        .expect_err("RPC browser_evaluate without BrowserEval must fail closed");
+    assert!(matches!(eval_err, SdkError::CapabilityDenied(_)));
+
+    // Verify SSRF over RPC is rejected fail-closed!
+    let ssrf_err = client
+        .invoke_tool(make_invocation(
+            104,
+            BROWSER_TOOL_ID,
+            json!({
+                "action": "navigate",
+                "name": "rpc",
+                "url": "http://169.254.169.254/latest/meta-data/"
+            }),
+            nav_grants,
+        ))
+        .await
+        .expect_err("RPC SSRF navigation must fail closed");
+    assert!(matches!(ssrf_err, SdkError::CapabilityDenied(_)));
+
+    client.shutdown();
+    drop(client);
+
+    if let Some(mut c) = confined_child {
+        let status = tokio::time::timeout(Duration::from_secs(5), c.wait())
+            .await
+            .expect("confined child exits cleanly")
+            .expect("wait confined");
+        assert!(status.success(), "expected clean confined exit, got {status}");
+    } else if let Some(mut p) = plain_child {
+        let status = tokio::time::timeout(Duration::from_secs(5), p.wait())
+            .await
+            .expect("child exits cleanly")
+            .expect("wait child");
+        assert!(status.success(), "expected clean exit, got {status}");
+    }
+}

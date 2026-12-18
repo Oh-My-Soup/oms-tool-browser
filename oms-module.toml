@@ -1,0 +1,29 @@
+manifest_schema_version = "0.1.0"
+module_id = "oms/tool-browser"
+publisher_id = "oms-dev"
+module_package_version = "0.1.0"
+rust_sdk_version = "0.1.0"
+target_triple = "x86_64-unknown-linux-gnu"
+transport = "native_rpc_stdio"
+trust_class = "confined_native"
+entrypoint = "bin/oms-tool-browser"
+description = "Pure-Rust Chrome DevTools Protocol (CDP) WebSocket + ARIA accessibility snapshot + SSRF/redirect-fenced browser automation pack"
+
+[[interfaces]]
+slot = "tool"
+version_range = "^0.1.0"
+protocol_range = "^0.1.0"
+negotiated_features = ["streaming_progress"]
+
+[[interfaces.capabilities]]
+cap = "network_connect"
+origin = "http://127.0.0.1:9222"
+protocol = "tcp"
+
+[interfaces.capabilities.redirect_policy]
+mode = "same_origin_only"
+
+[[interfaces.capabilities]]
+cap = "process_spawn"
+allowed_program_handles = ["browser-eval"]
+allow_network = true
