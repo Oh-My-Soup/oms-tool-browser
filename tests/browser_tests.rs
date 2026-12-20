@@ -1291,3 +1291,268 @@ async fn confined_protobuf_stdio_rpc_roundtrip_over_binary() {
         assert!(status.success(), "expected clean exit, got {status}");
     }
 }
+
+#[test]
+fn c2_ssrf_blocks_ipv4_private_loopback_cgnat_reserved_and_all_ipv6_embeddings_and_hostnames() {
+    let blocked_by_default = [
+        // IPv4 loopback & RFC1918
+        "http://127.0.0.1/",
+        "http://127.255.255.254:8080/",
+        "http://10.0.0.1/",
+        "http://172.16.0.1/",
+        "http://172.31.255.254/",
+        "http://192.168.1.1/",
+        // IPv4 CGNAT (100.64.0.0/10), IETF protocol (192.0.0.0/24), benchmarking (198.18.0.0/15), reserved (240.0.0.0/4)
+        "http://100.64.0.1/",
+        "http://100.127.255.254/",
+        "http://192.0.0.1/",
+        "http://198.18.0.1/",
+        "http://198.19.255.254/",
+        "http://240.0.0.1/",
+        "http://254.254.254.254/",
+        // IPv6 loopback, ULA (fc00::/7), site-local (fec0::/10)
+        "http://[::1]:8080/",
+        "http://[fc00::1]/",
+        "http://[fd12:3456:789a::1]/",
+        "http://[fec0::1]/",
+        // IPv6 IPv4-mapped (::ffff:0:0/96)
+        "http://[::ffff:127.0.0.1]/",
+        "http://[::ffff:10.0.0.1]/",
+        "http://[::ffff:100.64.0.1]/",
+        // IPv6 deprecated IPv4-compatible (::/96)
+        "http://[::169.254.169.254]/",
+        "http://[::127.0.0.1]/",
+        "http://[::10.0.0.1]/",
+        // IPv6 NAT64 well-known prefix (64:ff9b::/96)
+        "http://[64:ff9b::169.254.169.254]/",
+        "http://[64:ff9b::127.0.0.1]/",
+        "http://[64:ff9b::10.0.0.1]/",
+        // IPv6 IPv4-translated (::ffff:0:0:0/96)
+        "http://[::ffff:0:169.254.169.254]/",
+        "http://[::ffff:0:127.0.0.1]/",
+        "http://[::ffff:0:192.168.1.1]/",
+        // IPv6 6to4 (2002::/16) embedding 169.254.169.254, 127.0.0.1, 10.0.0.1
+        "http://[2002:a9fe:a9fe::1]/",
+        "http://[2002:7f00:0001::1]/",
+        "http://[2002:0a00:0001::1]/",
+        // Loopback & internal hostnames (including trailing FQDN dot)
+        "http://localhost/",
+        "http://localhost./",
+        "http://api.localhost/",
+        "http://api.localhost./",
+        "http://service.internal/",
+        "http://service.internal./",
+    ];
+
+    for bad in blocked_by_default {
+        let err = oms_tool_browser::validate_navigation_url(bad, false)
+            .expect_err(&format!("`{bad}` MUST be blocked by default SSRF policy"));
+        assert!(
+            matches!(err, BrowserError::SsrfBlocked { .. }),
+            "expected SsrfBlocked for `{bad}`, got {err:?}"
+        );
+    }
+
+    // Explicit `allow_loopback: true` permits loopback targets (`127.0.0.1`, `[::1]`, `localhost`)
+    // while STILL rejecting cloud metadata, RFC1918 private, CGNAT, and `.internal`!
+    let loopback_policy = BrowserSecurityPolicy::new()
+        .with_allow_loopback(true)
+        .with_allowed_origin("http://127.0.0.1:8080")
+        .expect("127.0.0.1 allowed when allow_loopback=true")
+        .with_allowed_origin("http://[::1]:8080")
+        .expect("::1 allowed when allow_loopback=true")
+        .with_allowed_origin("http://localhost:8080")
+        .expect("localhost allowed when allow_loopback=true");
+    assert!(loopback_policy
+        .authorize_initial_navigation("http://[::1]:8080/test", &[])
+        .is_ok());
+    assert!(matches!(
+        loopback_policy.authorize_initial_navigation("http://10.0.0.1/", &[]),
+        Err(BrowserError::SsrfBlocked { .. })
+    ));
+    assert!(matches!(
+        loopback_policy.authorize_initial_navigation("http://169.254.169.254/", &[]),
+        Err(BrowserError::SsrfBlocked { .. })
+    ));
+    assert!(matches!(
+        loopback_policy.authorize_initial_navigation("http://svc.internal/", &[]),
+        Err(BrowserError::SsrfBlocked { .. })
+    ));
+
+    // Explicit `allow_private_networks: true` permits RFC1918 / ULA / `.internal`,
+    // while STILL unconditionally blocking IMDS (`169.254.169.254`, `fd00:ec2::254`), CGNAT, and loopback!
+    let priv_policy = BrowserSecurityPolicy::new()
+        .with_allow_private_networks(true)
+        .with_allowed_origin("http://10.0.0.5:8080")
+        .expect("RFC1918 allowed when allow_private_networks=true");
+    assert!(priv_policy
+        .authorize_initial_navigation("http://10.0.0.5:8080/health", &[])
+        .is_ok());
+    assert!(matches!(
+        priv_policy.authorize_initial_navigation("http://[fd00:ec2::254]/", &[]),
+        Err(BrowserError::SsrfBlocked { .. })
+    ));
+    assert!(matches!(
+        priv_policy.authorize_initial_navigation("http://127.0.0.1/", &[]),
+        Err(BrowserError::SsrfBlocked { .. })
+    ));
+    assert!(matches!(
+        priv_policy.authorize_initial_navigation("http://100.64.0.1/", &[]),
+        Err(BrowserError::SsrfBlocked { .. })
+    ));
+}
+
+#[test]
+fn h2_attenuated_non_empty_caps_never_fallback_and_http_to_data_redirect_denied() {
+    // 1. Static policy has `https://allowed.example.com`, but invocation passes a NON-EMPTY
+    // attenuated capability slice WITHOUT any `NetworkConnect` grant (only `browser-navigate`).
+    // It MUST NOT fall back to `self.allowed_origins`!
+    let policy = BrowserSecurityPolicy::new()
+        .with_allowed_origin("https://allowed.example.com")
+        .expect("valid origin")
+        .with_allow_data_urls(true);
+
+    let attenuated_no_network = vec![process_cap(BROWSER_NAV_CAPABILITY_HANDLE)];
+    let err = policy
+        .authorize_initial_navigation("https://allowed.example.com/secret", &attenuated_no_network)
+        .expect_err("non-empty attenuated grants without NetworkConnect MUST NOT fall back to static allowed_origins");
+    assert!(
+        matches!(err, BrowserError::OriginNotGranted { .. }),
+        "expected OriginNotGranted, got {err:?}"
+    );
+
+    // Empty `granted_caps` still falls back to static `allowed_origins` for direct library callers.
+    policy
+        .authorize_initial_navigation("https://allowed.example.com/secret", &[])
+        .expect("empty granted_caps uses static allowed_origins");
+
+    // 2. Even when `allow_data_urls == true`, transitioning from an `http(s)` origin to `data:`
+    // MUST be rejected under both `DenyAll` and `SameOriginOnly`!
+    let init_origin = oms_tool_browser::NormalizedOrigin::parse("https://allowed.example.com")
+        .expect("parse origin");
+    for redir_policy in [RedirectPolicy::DenyAll, RedirectPolicy::SameOriginOnly] {
+        let redir_err = policy
+            .reauthorize_frame_navigated(
+                Some(&init_origin),
+                &redir_policy,
+                "data:text/html,<script>alert(1)</script>",
+                &[],
+            )
+            .expect_err("http(s) -> data: redirect MUST be rejected fail-closed");
+        assert!(
+            matches!(redir_err, BrowserError::RedirectOriginDenied { .. }),
+            "expected RedirectOriginDenied for {redir_policy:?}, got {redir_err:?}"
+        );
+    }
+
+    // Starting directly from an approved `data:` URL (`initial_origin == None`) still works.
+    policy
+        .reauthorize_frame_navigated(
+            None,
+            &RedirectPolicy::DenyAll,
+            "data:text/plain,hello",
+            &[],
+        )
+        .expect("data: initial document remains allowed when allow_data_urls=true");
+}
+
+#[tokio::test]
+async fn h2_cdp_broadcast_lagged_fails_closed_and_closes_target() {
+    // Dedicated mock CDP server that floods >512 async CDP events BEFORE replying to `Page.navigate`,
+    // deterministically triggering `broadcast::error::RecvError::Lagged(_)` on the client!
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind lag mock listener");
+    let addr = listener.local_addr().expect("local_addr");
+    let ws_url = format!("ws://127.0.0.1:{}/devtools/browser/lag", addr.port());
+    let closed_targets: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let closed_bg = Arc::clone(&closed_targets);
+
+    let server_task = tokio::spawn(async move {
+        let Ok((tcp, _)) = listener.accept().await else {
+            return;
+        };
+        let Ok(ws) = tokio_tungstenite::accept_async(tcp).await else {
+            return;
+        };
+        let (mut sink, mut stream) = ws.split();
+        while let Some(Ok(msg)) = stream.next().await {
+            let txt = match msg {
+                Message::Text(t) => t.to_string(),
+                Message::Close(_) => break,
+                _ => continue,
+            };
+            let Ok(req) = serde_json::from_str::<Value>(&txt) else {
+                continue;
+            };
+            let id = req.get("id").and_then(Value::as_u64).unwrap_or(0);
+            let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+            let session_id = req
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+
+            let result = match method {
+                "Target.createTarget" => json!({ "targetId": "target-lag-1" }),
+                "Target.attachToTarget" => json!({ "sessionId": "sess-lag-1" }),
+                "Target.closeTarget" => {
+                    if let Some(tid) = req.pointer("/params/targetId").and_then(Value::as_str) {
+                        closed_bg.lock().unwrap().push(tid.to_owned());
+                    }
+                    json!({ "success": true })
+                }
+                "Page.navigate" => {
+                    // Flood 600 events BEFORE sending the Page.navigate response so the 512-slot
+                    // broadcast receiver deterministically overflows and lags!
+                    for i in 0..600u32 {
+                        let mut ev = json!({
+                            "method": "Runtime.consoleAPICalled",
+                            "params": { "seq": i }
+                        });
+                        if let Some(sid) = &session_id {
+                            ev["sessionId"] = Value::String(sid.clone());
+                        }
+                        if sink.send(Message::Text(ev.to_string().into())).await.is_err() {
+                            return;
+                        }
+                    }
+                    json!({ "frameId": "frame-lag" })
+                }
+                _ => json!({}),
+            };
+            let mut resp = json!({ "id": id, "result": result });
+            if let Some(sid) = &session_id {
+                resp["sessionId"] = Value::String(sid.clone());
+            }
+            if sink.send(Message::Text(resp.to_string().into())).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let policy = BrowserSecurityPolicy::new()
+        .with_allowed_origin("https://trusted.example.com")
+        .expect("valid origin");
+    let mut supervisor =
+        BrowserSupervisor::new(BrowserToolConfig::new(&ws_url).with_policy(policy));
+
+    let opened = supervisor
+        .open_tab(Some("lagtab"), None, None, None, &[])
+        .await
+        .expect("open blank tab");
+
+    let err = supervisor
+        .navigate_tab(Some("lagtab"), "https://trusted.example.com/flood", &[])
+        .await
+        .expect_err("broadcast RecvError::Lagged MUST fail closed");
+    assert!(
+        matches!(err, BrowserError::RedirectOriginDenied { .. }),
+        "expected RedirectOriginDenied on lagged CDP event stream, got {err:?}"
+    );
+    assert!(
+        closed_targets.lock().unwrap().contains(&opened.target_id),
+        "target MUST be closed on lagged CDP event stream"
+    );
+
+    server_task.abort();
+}

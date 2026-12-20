@@ -38,9 +38,10 @@ pub use cdp::{
 pub use error::BrowserError;
 pub use oms_sdk::Tool as ToolExecutor;
 pub use policy::{
-    classify_browser_action, is_loopback_relay_url, validate_navigation_url, BrowserActionAuthority,
-    BrowserActionKind, BrowserCapability, BrowserSecurityPolicy, NormalizedOrigin,
-    BROWSER_EVAL_CAPABILITY_HANDLE, BROWSER_NAV_CAPABILITY_HANDLE,
+    classify_browser_action, is_loopback_relay_url, validate_navigation_url,
+    validate_navigation_url_with_options, BrowserActionAuthority, BrowserActionKind,
+    BrowserCapability, BrowserSecurityPolicy, NormalizedOrigin, BROWSER_EVAL_CAPABILITY_HANDLE,
+    BROWSER_NAV_CAPABILITY_HANDLE,
 };
 
 use oms_contracts::{ConnectionEpoch, ContractSlot, TrustClass};

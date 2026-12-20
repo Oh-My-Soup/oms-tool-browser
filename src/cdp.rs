@@ -491,7 +491,21 @@ impl CdpClient {
                         break;
                     }
                 }
-                Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                Ok(Err(broadcast::error::RecvError::Lagged(skipped))) => {
+                    // Fail closed: dropped CDP events could conceal an unauthorized `Page.frameNavigated` redirect!
+                    let _ = self.page_stop_loading(session_id).await;
+                    let _ = self.target_close_target(target_id).await;
+                    return Err(BrowserError::RedirectOriginDenied {
+                        from_origin: initial_origin
+                            .map(NormalizedOrigin::as_str)
+                            .unwrap_or("data:")
+                            .to_owned(),
+                        to_url: final_url,
+                        reason: format!(
+                            "CDP event stream lagged ({skipped} event(s) dropped); aborting navigation fail-closed"
+                        ),
+                    });
+                }
                 Ok(Err(broadcast::error::RecvError::Closed)) => break,
                 Err(_) => break,
             }

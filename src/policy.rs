@@ -189,7 +189,18 @@ const BLOCKED_METADATA_HOSTS: &[&str] = &[
     "metadata.packet.net",
 ];
 
-fn check_ipv4_ssrf(ip: Ipv4Addr, raw_url: &str) -> Result<(), BrowserError> {
+fn ipv4_from_u16_pair(hi: u16, lo: u16) -> Ipv4Addr {
+    let [a, b] = hi.to_be_bytes();
+    let [c, d] = lo.to_be_bytes();
+    Ipv4Addr::new(a, b, c, d)
+}
+
+fn check_ipv4_ssrf(
+    ip: Ipv4Addr,
+    raw_url: &str,
+    allow_loopback: bool,
+    allow_private_networks: bool,
+) -> Result<(), BrowserError> {
     let octets = ip.octets();
 
     // 0.0.0.0/8 ("this network" / unspecified bind wildcard)
@@ -197,6 +208,22 @@ fn check_ipv4_ssrf(ip: Ipv4Addr, raw_url: &str) -> Result<(), BrowserError> {
         return Err(BrowserError::SsrfBlocked {
             url: raw_url.to_owned(),
             reason: format!("unspecified/zero IPv4 address `{ip}` (0.0.0.0/8) is forbidden"),
+        });
+    }
+
+    // 127.0.0.0/8 loopback (blocked unless explicitly enabled via `allow_loopback`)
+    if ip.is_loopback() && !allow_loopback {
+        return Err(BrowserError::SsrfBlocked {
+            url: raw_url.to_owned(),
+            reason: format!("IPv4 loopback address `{ip}` (127.0.0.0/8) is forbidden"),
+        });
+    }
+
+    // RFC1918 private networks: 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16
+    if ip.is_private() && !allow_private_networks {
+        return Err(BrowserError::SsrfBlocked {
+            url: raw_url.to_owned(),
+            reason: format!("RFC1918 private IPv4 address `{ip}` is forbidden"),
         });
     }
 
@@ -218,11 +245,43 @@ fn check_ipv4_ssrf(ip: Ipv4Addr, raw_url: &str) -> Result<(), BrowserError> {
         });
     }
 
+    // CGNAT / Shared Address Space 100.64.0.0/10 (RFC 6598)
+    if octets[0] == 100 && (octets[1] & 0xc0) == 64 {
+        return Err(BrowserError::SsrfBlocked {
+            url: raw_url.to_owned(),
+            reason: format!("CGNAT IPv4 address `{ip}` (100.64.0.0/10) is forbidden"),
+        });
+    }
+
     // Oracle Cloud IMDS (192.0.0.192)
     if octets == [192, 0, 0, 192] {
         return Err(BrowserError::SsrfBlocked {
             url: raw_url.to_owned(),
             reason: "cloud metadata endpoint `192.0.0.192` is forbidden".to_owned(),
+        });
+    }
+
+    // IETF Protocol Assignments 192.0.0.0/24
+    if octets[0] == 192 && octets[1] == 0 && octets[2] == 0 {
+        return Err(BrowserError::SsrfBlocked {
+            url: raw_url.to_owned(),
+            reason: format!("reserved IPv4 address `{ip}` (192.0.0.0/24) is forbidden"),
+        });
+    }
+
+    // Network Interconnect Device Benchmarking 198.18.0.0/15 (RFC 2544)
+    if octets[0] == 198 && (octets[1] & 0xfe) == 18 {
+        return Err(BrowserError::SsrfBlocked {
+            url: raw_url.to_owned(),
+            reason: format!("benchmarking IPv4 address `{ip}` (198.18.0.0/15) is forbidden"),
+        });
+    }
+
+    // Reserved for future use / broadcast 240.0.0.0/4 (RFC 1112)
+    if (octets[0] & 0xf0) == 240 {
+        return Err(BrowserError::SsrfBlocked {
+            url: raw_url.to_owned(),
+            reason: format!("reserved/broadcast IPv4 address `{ip}` (240.0.0.0/4) is forbidden"),
         });
     }
 
@@ -237,7 +296,12 @@ fn check_ipv4_ssrf(ip: Ipv4Addr, raw_url: &str) -> Result<(), BrowserError> {
     Ok(())
 }
 
-fn check_ipv6_ssrf(ip: Ipv6Addr, raw_url: &str) -> Result<(), BrowserError> {
+fn check_ipv6_ssrf(
+    ip: Ipv6Addr,
+    raw_url: &str,
+    allow_loopback: bool,
+    allow_private_networks: bool,
+) -> Result<(), BrowserError> {
     if ip.is_unspecified() {
         return Err(BrowserError::SsrfBlocked {
             url: raw_url.to_owned(),
@@ -252,18 +316,32 @@ fn check_ipv6_ssrf(ip: Ipv6Addr, raw_url: &str) -> Result<(), BrowserError> {
         });
     }
 
-    // Prevent IPv4-mapped IPv6 bypasses such as `[::ffff:169.254.169.254]` or `[::ffff:0.0.0.0]`.
-    if let Some(mapped_v4) = ip.to_ipv4_mapped() {
-        check_ipv4_ssrf(mapped_v4, raw_url)?;
+    // Loopback `::1` (handle BEFORE deprecated IPv4-compatible `to_ipv4()`, which would map `::1` to `0.0.0.1`!)
+    if ip.is_loopback() {
+        if !allow_loopback {
+            return Err(BrowserError::SsrfBlocked {
+                url: raw_url.to_owned(),
+                reason: "IPv6 loopback address `::1` is forbidden".to_owned(),
+            });
+        }
+        return Ok(());
     }
 
     let segs = ip.segments();
 
-    // AWS EC2 IPv6 IMDS (`fd00:ec2::254`)
+    // AWS EC2 IPv6 IMDS (`fd00:ec2::254`) — ALWAYS forbidden regardless of private-network policy.
     if segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254] {
         return Err(BrowserError::SsrfBlocked {
             url: raw_url.to_owned(),
             reason: "AWS EC2 IPv6 metadata endpoint `fd00:ec2::254` is forbidden".to_owned(),
+        });
+    }
+
+    // IPv6 Unique Local Address (ULA) `fc00::/7`
+    if (segs[0] & 0xfe00) == 0xfc00 && !allow_private_networks {
+        return Err(BrowserError::SsrfBlocked {
+            url: raw_url.to_owned(),
+            reason: format!("IPv6 unique-local address `{ip}` ([fc00::]/7) is forbidden"),
         });
     }
 
@@ -275,18 +353,112 @@ fn check_ipv6_ssrf(ip: Ipv6Addr, raw_url: &str) -> Result<(), BrowserError> {
         });
     }
 
+    // Deprecated IPv6 site-local `fec0::/10` (RFC 3879)
+    if (segs[0] & 0xffc0) == 0xfec0 {
+        return Err(BrowserError::SsrfBlocked {
+            url: raw_url.to_owned(),
+            reason: format!("IPv6 site-local address `{ip}` ([fec0::]/10) is forbidden"),
+        });
+    }
+
+    // 1. IPv4-mapped IPv6 `::ffff:0:0/96` (e.g. `[::ffff:169.254.169.254]`, `[::ffff:127.0.0.1]`)
+    if let Some(mapped_v4) = ip.to_ipv4_mapped() {
+        check_ipv4_ssrf(mapped_v4, raw_url, allow_loopback, allow_private_networks)?;
+    }
+
+    // 2. Deprecated IPv4-compatible IPv6 `::/96` (e.g. `[::169.254.169.254]`, `[::127.0.0.1]`)
+    if let Some(compat_v4) = ip.to_ipv4() {
+        check_ipv4_ssrf(compat_v4, raw_url, allow_loopback, allow_private_networks)?;
+    }
+
+    // 3. NAT64 Well-Known Prefix `64:ff9b::/96` (RFC 6052) and Local-Use `64:ff9b:1::/48` (RFC 8215)
+    if segs[0] == 0x0064
+        && segs[1] == 0xff9b
+        && ((segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0) || segs[2] == 0x0001)
+    {
+        let embedded = ipv4_from_u16_pair(segs[6], segs[7]);
+        check_ipv4_ssrf(embedded, raw_url, allow_loopback, allow_private_networks)?;
+    }
+
+    // 4. IPv4-translated IPv6 `::ffff:0:0:0/96` (RFC 2765 SIIT)
+    if segs[0] == 0
+        && segs[1] == 0
+        && segs[2] == 0
+        && segs[3] == 0
+        && segs[4] == 0xffff
+        && segs[5] == 0
+    {
+        let embedded = ipv4_from_u16_pair(segs[6], segs[7]);
+        check_ipv4_ssrf(embedded, raw_url, allow_loopback, allow_private_networks)?;
+    }
+
+    // 5. 6to4 `2002::/16` (RFC 3056) — embedded IPv4 occupies `(segs[1], segs[2])`
+    if segs[0] == 0x2002 {
+        let embedded = ipv4_from_u16_pair(segs[1], segs[2]);
+        check_ipv4_ssrf(embedded, raw_url, allow_loopback, allow_private_networks)?;
+    }
+
+    Ok(())
+}
+
+fn check_hostname_ssrf(
+    raw_host: &str,
+    raw_url: &str,
+    allow_loopback: bool,
+    allow_private_networks: bool,
+) -> Result<(), BrowserError> {
+    let host = normalize_host_str(raw_host);
+    if host.is_empty() {
+        return Err(BrowserError::InvalidArgument(format!(
+            "navigation URL `{raw_url}` has an empty host"
+        )));
+    }
+
+    if BLOCKED_METADATA_HOSTS.contains(&host.as_str())
+        || host.ends_with(".metadata.google.internal")
+    {
+        return Err(BrowserError::SsrfBlocked {
+            url: raw_url.to_owned(),
+            reason: format!("cloud metadata hostname `{host}` is forbidden"),
+        });
+    }
+
+    if !allow_loopback && (host == "localhost" || host.ends_with(".localhost")) {
+        return Err(BrowserError::SsrfBlocked {
+            url: raw_url.to_owned(),
+            reason: format!("loopback hostname `{host}` is forbidden"),
+        });
+    }
+
+    if !allow_private_networks && (host == "internal" || host.ends_with(".internal")) {
+        return Err(BrowserError::SsrfBlocked {
+            url: raw_url.to_owned(),
+            reason: format!("internal/private hostname `{host}` is forbidden"),
+        });
+    }
+
     Ok(())
 }
 
 /// Validate a candidate URL against forbidden schemes (`file://`, `chrome://`, `devtools://`,
-/// `javascript:`, unapproved `data:`) and unconditional SSRF endpoints (`169.254.169.254`,
-/// `100.100.100.200`, `metadata.google.internal`, `fd00:ec2::254`, `[fe80::]/10`, `0.0.0.0`).
+/// `javascript:`, unapproved `data:`) and fail-closed SSRF endpoints (cloud metadata, loopback,
+/// RFC1918 private, CGNAT, link-local, ULA, site-local, and embedded-IPv4 IPv6 transitions).
 ///
 /// Returns `Ok(Some(NormalizedOrigin))` for valid `http`/`https` URLs, or `Ok(None)` only for
 /// explicitly approved `data:` URLs when `allow_data_urls` is `true`.
 pub fn validate_navigation_url(
     raw_url: &str,
     allow_data_urls: bool,
+) -> Result<Option<NormalizedOrigin>, BrowserError> {
+    validate_navigation_url_with_options(raw_url, allow_data_urls, false, false)
+}
+
+/// Validate a candidate URL with explicit loopback and private-network opt-in flags.
+pub fn validate_navigation_url_with_options(
+    raw_url: &str,
+    allow_data_urls: bool,
+    allow_loopback: bool,
+    allow_private_networks: bool,
 ) -> Result<Option<NormalizedOrigin>, BrowserError> {
     let trimmed = raw_url.trim();
     if trimmed.is_empty() {
@@ -343,32 +515,26 @@ pub fn validate_navigation_url(
     let raw_host = parsed.host_str().ok_or_else(|| {
         BrowserError::InvalidArgument(format!("navigation URL `{trimmed}` is missing a host"))
     })?;
-    let host = normalize_host_str(raw_host);
-    if host.is_empty() {
-        return Err(BrowserError::InvalidArgument(format!(
-            "navigation URL `{trimmed}` has an empty host"
-        )));
-    }
-
-    if BLOCKED_METADATA_HOSTS.contains(&host.as_str())
-        || host.ends_with(".metadata.google.internal")
-    {
-        return Err(BrowserError::SsrfBlocked {
-            url: trimmed.to_owned(),
-            reason: format!("cloud metadata hostname `{host}` is forbidden"),
-        });
-    }
+    check_hostname_ssrf(raw_host, trimmed, allow_loopback, allow_private_networks)?;
 
     // Check IP literals (both `url::Host` parsed IPv4/IPv6 and standard `IpAddr` parsing).
     match parsed.host() {
-        Some(url::Host::Ipv4(v4)) => check_ipv4_ssrf(v4, trimmed)?,
-        Some(url::Host::Ipv6(v6)) => check_ipv6_ssrf(v6, trimmed)?,
+        Some(url::Host::Ipv4(v4)) => {
+            check_ipv4_ssrf(v4, trimmed, allow_loopback, allow_private_networks)?
+        }
+        Some(url::Host::Ipv6(v6)) => {
+            check_ipv6_ssrf(v6, trimmed, allow_loopback, allow_private_networks)?
+        }
         Some(url::Host::Domain(dom)) => {
             let norm_dom = normalize_host_str(dom);
             if let Ok(ip) = norm_dom.parse::<IpAddr>() {
                 match ip {
-                    IpAddr::V4(v4) => check_ipv4_ssrf(v4, trimmed)?,
-                    IpAddr::V6(v6) => check_ipv6_ssrf(v6, trimmed)?,
+                    IpAddr::V4(v4) => {
+                        check_ipv4_ssrf(v4, trimmed, allow_loopback, allow_private_networks)?
+                    }
+                    IpAddr::V6(v6) => {
+                        check_ipv6_ssrf(v6, trimmed, allow_loopback, allow_private_networks)?
+                    }
                 }
             }
             // Block octal/hex/decimal single-integer IPv4 encodings that url crate might leave as domain if malformed,
@@ -402,6 +568,12 @@ pub struct BrowserSecurityPolicy {
     pub default_redirect_policy: RedirectPolicy,
     /// Whether `data:` URLs are explicitly approved (defaults to `false` — fail-closed).
     pub allow_data_urls: bool,
+    /// Whether loopback navigation targets (`127.0.0.0/8`, `::1`, `localhost`) are permitted (defaults to `false`).
+    #[serde(default)]
+    pub allow_loopback: bool,
+    /// Whether RFC1918 / ULA / `.internal` private-network navigation targets are permitted (defaults to `false`).
+    #[serde(default)]
+    pub allow_private_networks: bool,
     /// Static capabilities held by direct Rust library callers when no `ToolInvocation` envelope is used.
     pub static_capabilities: BTreeSet<BrowserCapability>,
 }
@@ -414,20 +586,47 @@ impl Default for BrowserSecurityPolicy {
             allowed_origins: BTreeSet::new(),
             default_redirect_policy: RedirectPolicy::SameOriginOnly,
             allow_data_urls: false,
+            allow_loopback: false,
+            allow_private_networks: false,
             static_capabilities,
         }
     }
 }
 
 impl BrowserSecurityPolicy {
-    /// Create a fail-closed default policy (no origins allowed, `data:` denied, `BrowserEval` denied).
+    /// Create a fail-closed default policy (no origins allowed, `data:` denied, loopback/private denied, `BrowserEval` denied).
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Explicitly permit or forbid loopback page navigation targets (`127.0.0.0/8`, `::1`, `localhost`; default `false`).
+    pub fn with_allow_loopback(mut self, allow: bool) -> Self {
+        self.allow_loopback = allow;
+        self
+    }
+
+    /// Explicitly permit or forbid private-network page navigation targets (RFC1918, ULA, `*.internal`; default `false`).
+    pub fn with_allow_private_networks(mut self, allow: bool) -> Self {
+        self.allow_private_networks = allow;
+        self
+    }
+
+    fn validate_url(
+        &self,
+        raw_url: &str,
+        allow_data_urls: bool,
+    ) -> Result<Option<NormalizedOrigin>, BrowserError> {
+        validate_navigation_url_with_options(
+            raw_url,
+            allow_data_urls,
+            self.allow_loopback,
+            self.allow_private_networks,
+        )
+    }
+
     /// Authorize an `http://` or `https://` origin in the static policy allowlist.
     pub fn with_allowed_origin(mut self, origin: &str) -> Result<Self, BrowserError> {
-        let Some(norm) = validate_navigation_url(origin, false)? else {
+        let Some(norm) = self.validate_url(origin, false)? else {
             return Err(BrowserError::InvalidArgument(format!(
                 "expected http/https origin, got `{origin}`"
             )));
@@ -475,7 +674,7 @@ impl BrowserSecurityPolicy {
             } = cap
             {
                 if matches!(protocol, NetworkProtocol::Http | NetworkProtocol::Https) {
-                    if let Ok(Some(norm)) = validate_navigation_url(origin, false) {
+                    if let Ok(Some(norm)) = self.validate_url(origin, false) {
                         let proto_matches = (norm.scheme() == "http"
                             && *protocol == NetworkProtocol::Http)
                             || (norm.scheme() == "https" && *protocol == NetworkProtocol::Https);
@@ -487,19 +686,10 @@ impl BrowserSecurityPolicy {
             }
         }
 
-        // If `granted_caps` explicitly supplied `NetworkConnect` capabilities, enforce the invocation's
-        // attenuated grant set strictly; otherwise fall back to the supervisor's configured `allowed_origins`.
-        let has_invocation_network_grants = granted_caps.iter().any(|c| {
-            matches!(
-                c,
-                CapabilitySpec::NetworkConnect {
-                    protocol: NetworkProtocol::Http | NetworkProtocol::Https,
-                    ..
-                }
-            )
-        });
-
-        if !has_invocation_network_grants {
+        // Only fall back to the supervisor's statically configured `allowed_origins` when no
+        // per-invocation capability set was passed (`granted_caps.is_empty()`). Never override an
+        // attenuated non-empty invocation grant list!
+        if granted_caps.is_empty() {
             for norm in &self.allowed_origins {
                 out.push((norm.clone(), self.default_redirect_policy.clone()));
             }
@@ -518,7 +708,7 @@ impl BrowserSecurityPolicy {
         raw_url: &str,
         granted_caps: &[CapabilitySpec],
     ) -> Result<(Option<NormalizedOrigin>, RedirectPolicy), BrowserError> {
-        let Some(target_origin) = validate_navigation_url(raw_url, self.allow_data_urls)? else {
+        let Some(target_origin) = self.validate_url(raw_url, self.allow_data_urls)? else {
             // Approved `data:` URL has no network origin.
             return Ok((None, RedirectPolicy::DenyAll));
         };
@@ -537,8 +727,9 @@ impl BrowserSecurityPolicy {
     /// Re-verify every `Page.frameNavigated` event URL during navigation (RFC-0001 `B5`).
     ///
     /// If the page redirects to an SSRF endpoint, a forbidden scheme (`file://`, etc.), or
-    /// cross-origin to an ungranted domain, this returns `Err(BrowserError::RedirectOriginDenied)`
-    /// so the caller immediately closes/aborts the CDP target!
+    /// cross-origin to an ungranted domain (including transitioning from `http(s)` to `data:`),
+    /// this returns `Err(BrowserError::RedirectOriginDenied)` so the caller immediately closes/aborts
+    /// the CDP target!
     pub fn reauthorize_frame_navigated(
         &self,
         initial_origin: Option<&NormalizedOrigin>,
@@ -556,9 +747,23 @@ impl BrowserSecurityPolicy {
             return Ok(None);
         }
 
-        let navigated_origin = match validate_navigation_url(navigated_url, self.allow_data_urls) {
+        let navigated_origin = match self.validate_url(navigated_url, self.allow_data_urls) {
             Ok(Some(origin)) => origin,
-            Ok(None) => return Ok(None),
+            Ok(None) => {
+                // Reject transitions from `http(s)` (`initial_origin.is_some()`) to opaque `data:`
+                // under `DenyAll` / `SameOriginOnly` (and `AllowListedOrigins`, since `data:` has no origin).
+                if let Some(init_origin) = initial_origin {
+                    return Err(BrowserError::RedirectOriginDenied {
+                        from_origin: from_label,
+                        to_url: navigated_url.trim().to_owned(),
+                        reason: format!(
+                            "redirect from `{}` to opaque `data:` URL denied under redirect policy `{active_redirect_policy:?}`",
+                            init_origin.as_str()
+                        ),
+                    });
+                }
+                return Ok(None);
+            }
             Err(err) => {
                 return Err(BrowserError::RedirectOriginDenied {
                     from_origin: from_label,
