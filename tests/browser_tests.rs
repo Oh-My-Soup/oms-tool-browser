@@ -1911,7 +1911,7 @@ async fn confined_protobuf_stdio_rpc_roundtrip_over_binary() {
 }
 
 #[test]
-fn c2_ssrf_blocks_ipv4_private_loopback_cgnat_reserved_and_all_ipv6_embeddings_and_hostnames() {
+fn ssrf_blocks_ipv4_private_loopback_cgnat_reserved_and_all_ipv6_embeddings_and_hostnames() {
     let blocked_by_default = [
         // IPv4 loopback & RFC1918
         "http://127.0.0.1/",
@@ -2025,7 +2025,7 @@ fn c2_ssrf_blocks_ipv4_private_loopback_cgnat_reserved_and_all_ipv6_embeddings_a
 }
 
 #[test]
-fn h2_attenuated_non_empty_caps_never_fallback_and_http_to_data_redirect_denied() {
+fn attenuated_non_empty_caps_never_fallback_and_http_to_data_redirect_denied() {
     // 1. Static policy has `https://allowed.example.com`, but invocation passes a NON-EMPTY
     // attenuated capability slice WITHOUT any `NetworkConnect` grant (only `browser-navigate`).
     // It MUST NOT fall back to `self.allowed_origins`!
@@ -2074,7 +2074,7 @@ fn h2_attenuated_non_empty_caps_never_fallback_and_http_to_data_redirect_denied(
 }
 
 #[tokio::test]
-async fn h2_cdp_broadcast_lagged_fails_closed_and_closes_target() {
+async fn cdp_broadcast_lagged_fails_closed_and_closes_target() {
     // Dedicated mock CDP server that floods >512 async CDP events BEFORE replying to `Page.navigate`,
     // deterministically triggering `broadcast::error::RecvError::Lagged(_)` on the client!
     let listener = TcpListener::bind("127.0.0.1:0")
