@@ -108,6 +108,55 @@ struct MockCdpState {
     eval_expressions: Vec<String>,
     /// Optional redirect sequence emitted after `Page.navigate`: list of `Page.frameNavigated` URLs.
     redirect_chain_for_url: Vec<(String, Vec<String>)>,
+    /// Pages the main frame moves through while `Accessibility.getFullAXTree` is running.
+    navigate_during_snapshot: Vec<String>,
+    /// Page the main frame moves to when the left mouse button is pressed.
+    navigate_on_click: Option<String>,
+    /// Answer `Target.closeTarget` with `success: false` and keep the target open.
+    refuse_close: bool,
+    /// Accept new TCP connections, but never answer the WebSocket handshake.
+    ignore_new_connections: bool,
+}
+
+/// CDP `Page.Frame` for a page. A URL written as `error:<url>` is a page that failed to load.
+fn mock_frame(url: &str) -> Value {
+    match url.strip_prefix("error:") {
+        Some(failed_url) => json!({
+            "id": "frame-main",
+            "url": "chrome-error://chromewebdata/",
+            "unreachableUrl": failed_url,
+        }),
+        None => json!({ "id": "frame-main", "url": url }),
+    }
+}
+
+impl MockCdpState {
+    /// Change the page a target shows without any CDP command, as a script in the page can.
+    fn show_page(&mut self, target_id: &str, new_url: &str) {
+        for (tid, url) in &mut self.open_targets {
+            if tid.as_str() == target_id {
+                new_url.clone_into(url);
+            }
+        }
+    }
+
+    fn command_count(&self, method: &str) -> usize {
+        self.commands
+            .iter()
+            .filter(|(name, _)| name == method)
+            .count()
+    }
+}
+
+fn frame_navigated_event(url: &str, session_id: Option<&str>) -> Value {
+    let mut event = json!({
+        "method": "Page.frameNavigated",
+        "params": { "frame": mock_frame(url) }
+    });
+    if let Some(sid) = session_id {
+        event["sessionId"] = json!(sid);
+    }
+    event
 }
 
 struct MockCdpServer {
@@ -141,6 +190,11 @@ impl MockCdpServer {
                 let my_seq_start = target_seq;
                 target_seq += 100;
                 tokio::spawn(async move {
+                    let ignored = st.lock().expect("mock state lock").ignore_new_connections;
+                    if ignored {
+                        // Keeps `tcp_stream` open until the test ends.
+                        std::future::pending::<()>().await;
+                    }
                     let Ok(ws) = tokio_tungstenite::accept_async(tcp_stream).await else {
                         return;
                     };
@@ -171,6 +225,14 @@ impl MockCdpServer {
                             .and_then(Value::as_str)
                             .map(str::to_owned);
 
+                        // Session ids are `sess-<target id>`.
+                        let session_target = session_id
+                            .as_deref()
+                            .and_then(|sid| sid.strip_prefix("sess-"))
+                            .unwrap_or("")
+                            .to_owned();
+
+                        let mut pre_events: Vec<Value> = Vec::new();
                         let mut post_events: Vec<Value> = Vec::new();
                         let result = {
                             let mut guard = st.lock().expect("mock state lock");
@@ -217,9 +279,21 @@ impl MockCdpServer {
                                         .and_then(Value::as_str)
                                         .unwrap_or("")
                                         .to_owned();
-                                    guard.open_targets.retain(|(id, _)| id != &tid);
-                                    guard.closed_targets.push(tid);
-                                    json!({ "success": true })
+                                    if guard.refuse_close {
+                                        json!({ "success": false })
+                                    } else {
+                                        guard.open_targets.retain(|(id, _)| id != &tid);
+                                        guard.closed_targets.push(tid);
+                                        json!({ "success": true })
+                                    }
+                                }
+                                "Page.getFrameTree" => {
+                                    let frame = guard
+                                        .open_targets
+                                        .iter()
+                                        .find(|(tid, _)| tid == &session_target)
+                                        .map(|(_, url)| mock_frame(url));
+                                    json!({ "frameTree": { "frame": frame } })
                                 }
                                 "Page.navigate" => {
                                     let url = params
@@ -237,19 +311,11 @@ impl MockCdpServer {
                                         );
 
                                     for hop_url in hops {
-                                        let mut ev = json!({
-                                            "method": "Page.frameNavigated",
-                                            "params": {
-                                                "frame": {
-                                                    "id": "frame-main",
-                                                    "url": hop_url,
-                                                }
-                                            }
-                                        });
-                                        if let Some(sid) = &session_id {
-                                            ev["sessionId"] = Value::String(sid.clone());
-                                        }
-                                        post_events.push(ev);
+                                        guard.show_page(&session_target, &hop_url);
+                                        post_events.push(frame_navigated_event(
+                                            &hop_url,
+                                            session_id.as_deref(),
+                                        ));
                                     }
                                     let mut load_ev = json!({
                                         "method": "Page.loadEventFired",
@@ -262,6 +328,13 @@ impl MockCdpServer {
                                     json!({ "frameId": "frame-main" })
                                 }
                                 "Accessibility.getFullAXTree" => {
+                                    for url in std::mem::take(&mut guard.navigate_during_snapshot) {
+                                        guard.show_page(&session_target, &url);
+                                        pre_events.push(frame_navigated_event(
+                                            &url,
+                                            session_id.as_deref(),
+                                        ));
+                                    }
                                     json!({
                                         "nodes": [
                                             {
@@ -350,6 +423,11 @@ impl MockCdpServer {
                                     }
                                 }
                                 "Input.dispatchMouseEvent" => {
+                                    if params["type"] == "mousePressed" {
+                                        if let Some(url) = guard.navigate_on_click.take() {
+                                            guard.show_page(&session_target, &url);
+                                        }
+                                    }
                                     guard.mouse_events.push(params);
                                     json!({})
                                 }
@@ -383,6 +461,15 @@ impl MockCdpServer {
                             }
                         };
 
+                        for ev in pre_events {
+                            if sink
+                                .send(Message::Text(ev.to_string().into()))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
                         let mut resp = json!({
                             "id": id,
                             "result": result,
@@ -416,6 +503,13 @@ impl MockCdpServer {
             state,
             task,
         }
+    }
+
+    /// Stop listening, so that new connections are refused. Open connections stay.
+    async fn stop_listening(&mut self) {
+        self.task.abort();
+        let stopped = (&mut self.task).await;
+        assert!(stopped.is_err(), "the accept loop only ends by abort");
     }
 }
 
@@ -889,6 +983,508 @@ async fn cross_origin_frame_navigated_redirect_triggers_redirect_origin_denied_a
     }
 }
 
+const PORTAL: &str = "https://portal.example.com";
+const METADATA_URL: &str = "http://169.254.169.254/latest/meta-data";
+
+/// Supervisor with one tab named `main` that shows a page on [`PORTAL`]. Returns the target id.
+async fn open_portal_tab(server: &MockCdpServer) -> (BrowserSupervisor, String) {
+    let policy = BrowserSecurityPolicy::new()
+        .with_allowed_origin(PORTAL)
+        .expect("valid origin")
+        .with_browser_eval(true);
+    let mut supervisor =
+        BrowserSupervisor::new(BrowserToolConfig::new(&server.ws_url).with_policy(policy));
+    let opened = supervisor
+        .open_tab(
+            Some("main"),
+            Some("https://portal.example.com/home"),
+            None,
+            None,
+            &[],
+        )
+        .await
+        .expect("open granted page");
+    (supervisor, opened.target_id)
+}
+
+/// The tab was closed in the browser and is no longer managed.
+async fn assert_tab_dropped(
+    server: &MockCdpServer,
+    supervisor: &mut BrowserSupervisor,
+    target_id: &str,
+) {
+    let (managed, _) = supervisor.list_tabs().await.expect("list_tabs");
+    assert!(managed.is_empty(), "the denied tab must be dropped");
+    let guard = server.state.lock().expect("mock state");
+    assert!(
+        guard.closed_targets.iter().any(|tid| tid == target_id),
+        "the denied target must be closed"
+    );
+}
+
+#[tokio::test]
+async fn page_that_redirects_itself_after_load_is_denied_on_every_operation() {
+    for operation in [
+        "snapshot",
+        "screenshot",
+        "evaluate",
+        "click",
+        "type",
+        "press",
+    ] {
+        let server = MockCdpServer::start().await;
+        let (mut supervisor, target_id) = open_portal_tab(&server).await;
+        supervisor
+            .snapshot_tab(Some("main"), AriaSnapshotOptions::default(), &[])
+            .await
+            .expect("the granted page can be read");
+
+        // The load event is long gone when a script in the page changes its location.
+        server
+            .state
+            .lock()
+            .expect("mock state")
+            .show_page(&target_id, METADATA_URL);
+
+        let denied = match operation {
+            "snapshot" => supervisor
+                .snapshot_tab(Some("main"), AriaSnapshotOptions::default(), &[])
+                .await
+                .map(|_| ()),
+            "screenshot" => supervisor
+                .capture_screenshot(Some("main"), None, &[])
+                .await
+                .map(|_| ()),
+            "evaluate" => supervisor
+                .evaluate_js(Some("main"), "document.body.innerText", &[])
+                .await
+                .map(|_| ()),
+            "click" => supervisor
+                .click(Some("main"), None, Some((10.0, 10.0)), &[])
+                .await
+                .map(|_| ()),
+            "type" => supervisor
+                .type_text(Some("main"), None, "secret", &[])
+                .await
+                .map(|_| ()),
+            _ => supervisor
+                .press_key(Some("main"), None, "Enter", &[])
+                .await
+                .map(|_| ()),
+        };
+        assert!(
+            matches!(&denied, Err(BrowserError::RedirectOriginDenied { to_url, .. }) if to_url == METADATA_URL),
+            "`{operation}` must be denied, got {denied:?}"
+        );
+
+        {
+            let guard = server.state.lock().expect("mock state");
+            assert_eq!(
+                guard.command_count("Accessibility.getFullAXTree"),
+                1,
+                "only the first snapshot may reach the page"
+            );
+            assert_eq!(guard.command_count("Page.captureScreenshot"), 0);
+            assert_eq!(guard.eval_expressions, [] as [String; 0]);
+            assert_eq!(guard.mouse_events, [] as [Value; 0]);
+            assert_eq!(guard.key_events, [] as [Value; 0]);
+        }
+        assert_tab_dropped(&server, &mut supervisor, &target_id).await;
+    }
+}
+
+#[tokio::test]
+async fn page_that_redirects_during_a_snapshot_returns_no_content() {
+    for pages in [
+        vec![METADATA_URL.to_owned()],
+        // The page is back on the granted origin by the time the snapshot returns.
+        vec![
+            METADATA_URL.to_owned(),
+            "https://portal.example.com/home".to_owned(),
+        ],
+    ] {
+        let server = MockCdpServer::start().await;
+        let (mut supervisor, target_id) = open_portal_tab(&server).await;
+        server
+            .state
+            .lock()
+            .expect("mock state")
+            .navigate_during_snapshot
+            .clone_from(&pages);
+
+        let denied = supervisor
+            .snapshot_tab(Some("main"), AriaSnapshotOptions::default(), &[])
+            .await
+            .expect_err("content read during the redirect must not be returned");
+        assert!(
+            matches!(denied, BrowserError::RedirectOriginDenied { .. }),
+            "{pages:?}: got {denied:?}"
+        );
+        assert_tab_dropped(&server, &mut supervisor, &target_id).await;
+    }
+}
+
+#[tokio::test]
+async fn text_is_not_typed_into_a_page_reached_by_the_focusing_click() {
+    let server = MockCdpServer::start().await;
+    let (mut supervisor, target_id) = open_portal_tab(&server).await;
+    supervisor
+        .snapshot_tab(Some("main"), AriaSnapshotOptions::default(), &[])
+        .await
+        .expect("snapshot to get refs");
+    server.state.lock().expect("mock state").navigate_on_click =
+        Some("https://evil.example.net/form".to_owned());
+
+    let denied = supervisor
+        .fill(Some("main"), "e2", "hunter2", &[])
+        .await
+        .expect_err("the click left the granted origin");
+    assert!(
+        matches!(denied, BrowserError::RedirectOriginDenied { .. }),
+        "got {denied:?}"
+    );
+    assert_eq!(
+        server.state.lock().expect("mock state").key_events,
+        [] as [Value; 0]
+    );
+    assert_tab_dropped(&server, &mut supervisor, &target_id).await;
+}
+
+#[tokio::test]
+async fn tab_without_a_page_and_same_origin_navigation_stay_usable() {
+    let server = MockCdpServer::start().await;
+    let (mut supervisor, target_id) = open_portal_tab(&server).await;
+    server
+        .state
+        .lock()
+        .expect("mock state")
+        .show_page(&target_id, "https://portal.example.com/next");
+    supervisor
+        .snapshot_tab(Some("main"), AriaSnapshotOptions::default(), &[])
+        .await
+        .expect("a page may move within its granted origin");
+    let (managed, _) = supervisor.list_tabs().await.expect("list_tabs");
+    assert_eq!(managed[0].url, "https://portal.example.com/next");
+
+    supervisor
+        .open_tab(Some("blank"), None, None, None, &[])
+        .await
+        .expect("open blank tab");
+    supervisor
+        .snapshot_tab(Some("blank"), AriaSnapshotOptions::default(), &[])
+        .await
+        .expect("a tab that never navigated stays usable");
+}
+
+#[tokio::test]
+async fn failed_load_is_judged_by_the_address_that_failed() {
+    let server = MockCdpServer::start_with_redirects(vec![(
+        "https://portal.example.com/start".to_owned(),
+        vec![
+            "https://portal.example.com/start".to_owned(),
+            "error:https://portal.example.com/down".to_owned(),
+        ],
+    )])
+    .await;
+    let (mut supervisor, target_id) = open_portal_tab(&server).await;
+    supervisor
+        .navigate_tab(Some("main"), "https://portal.example.com/start", &[])
+        .await
+        .expect("a failed load of a granted address must not close the tab");
+    supervisor
+        .snapshot_tab(Some("main"), AriaSnapshotOptions::default(), &[])
+        .await
+        .expect("the error page of a granted address can be read");
+
+    server
+        .state
+        .lock()
+        .expect("mock state")
+        .show_page(&target_id, &format!("error:{METADATA_URL}"));
+    let denied = supervisor
+        .snapshot_tab(Some("main"), AriaSnapshotOptions::default(), &[])
+        .await
+        .expect_err("the address that failed is not granted");
+    assert!(
+        matches!(&denied, BrowserError::RedirectOriginDenied { to_url, .. } if to_url == METADATA_URL),
+        "got {denied:?}"
+    );
+    assert_tab_dropped(&server, &mut supervisor, &target_id).await;
+}
+
+#[tokio::test]
+async fn page_may_move_to_a_blank_page_or_another_granted_origin() {
+    let server = MockCdpServer::start().await;
+    let policy = BrowserSecurityPolicy::new()
+        .with_allowed_origin(PORTAL)
+        .expect("valid origin")
+        .with_allowed_origin("https://docs.example.com")
+        .expect("valid origin")
+        .with_allow_data_urls(true);
+    let mut supervisor =
+        BrowserSupervisor::new(BrowserToolConfig::new(&server.ws_url).with_policy(policy));
+    let target_id = supervisor
+        .open_tab(
+            Some("main"),
+            Some("https://portal.example.com/home"),
+            None,
+            None,
+            &[],
+        )
+        .await
+        .expect("open granted page")
+        .target_id;
+
+    for page in [
+        "about:blank",
+        "https://docs.example.com/guide",
+        "https://portal.example.com/home",
+    ] {
+        server
+            .state
+            .lock()
+            .expect("mock state")
+            .show_page(&target_id, page);
+        supervisor
+            .snapshot_tab(Some("main"), AriaSnapshotOptions::default(), &[])
+            .await
+            .expect("the page is allowed");
+        let (managed, _) = supervisor.list_tabs().await.expect("list_tabs");
+        assert_eq!(managed[0].url, page);
+    }
+
+    // Allowing `data:` URLs for `navigate` does not let a web page lead to one.
+    server
+        .state
+        .lock()
+        .expect("mock state")
+        .show_page(&target_id, "data:text/html,hello");
+    let denied = supervisor
+        .snapshot_tab(Some("main"), AriaSnapshotOptions::default(), &[])
+        .await
+        .expect_err("a web page must not lead to a `data:` page");
+    assert!(
+        matches!(denied, BrowserError::RedirectOriginDenied { .. }),
+        "got {denied:?}"
+    );
+    assert_tab_dropped(&server, &mut supervisor, &target_id).await;
+}
+
+#[tokio::test]
+async fn tabs_of_a_browser_that_is_gone_do_not_block_open_or_close() {
+    let mut old_browser = MockCdpServer::start().await;
+    let new_browser = MockCdpServer::start().await;
+    let (mut supervisor, _) = open_portal_tab(&old_browser).await;
+    supervisor
+        .open_tab(Some("other"), None, None, None, &[])
+        .await
+        .expect("open second tab");
+    old_browser.stop_listening().await;
+
+    supervisor
+        .open_tab(Some("main"), None, None, Some(&new_browser.ws_url), &[])
+        .await
+        .expect("the name is free again, because the old browser is gone");
+    let closed = supervisor
+        .close_tab(Some("other"), false)
+        .await
+        .expect("a tab of the old browser is gone too");
+    assert_eq!(closed, ["other"]);
+    let (managed, targets) = supervisor.list_tabs().await.expect("list_tabs");
+    assert_eq!(managed.len(), 1);
+    assert_eq!(targets.len(), 1);
+}
+
+#[tokio::test]
+async fn tab_of_an_old_browser_that_does_not_answer_stays_tracked() {
+    let old_browser = MockCdpServer::start().await;
+    let new_browser = MockCdpServer::start().await;
+    let mut supervisor = BrowserSupervisor::new(
+        BrowserToolConfig::new(&old_browser.ws_url).with_command_timeout_ms(500),
+    );
+    supervisor
+        .open_tab(Some("old"), None, None, None, &[])
+        .await
+        .expect("open tab in the old browser");
+    old_browser
+        .state
+        .lock()
+        .expect("mock state")
+        .ignore_new_connections = true;
+    supervisor
+        .open_tab(Some("new"), None, None, Some(&new_browser.ws_url), &[])
+        .await
+        .expect("open tab in the new browser");
+
+    let error = supervisor
+        .close_tab(Some("old"), false)
+        .await
+        .expect_err("a timeout does not show that the browser is gone");
+    assert!(
+        matches!(&error, BrowserError::TabNotClosed { tab_names, .. } if *tab_names == ["old"]),
+        "got {error:?}"
+    );
+    let (managed, _) = supervisor.list_tabs().await.expect("list_tabs");
+    assert_eq!(managed.len(), 2);
+}
+
+#[tokio::test]
+async fn tab_of_the_current_browser_stays_tracked_when_connecting_fails() {
+    let mut browser = MockCdpServer::start().await;
+    let mut unreachable = MockCdpServer::start().await;
+    let (mut supervisor, _) = open_portal_tab(&browser).await;
+    browser.stop_listening().await;
+    unreachable.stop_listening().await;
+    // Switching away and back drops the live connection. The first browser is current again.
+    for ws_url in [&unreachable.ws_url, &browser.ws_url] {
+        let error = supervisor
+            .open_tab(Some("probe"), None, None, Some(ws_url), &[])
+            .await
+            .expect_err("nothing is listening");
+        assert!(
+            matches!(error, BrowserError::CdpTransport(_)),
+            "got {error:?}"
+        );
+    }
+
+    let error = supervisor
+        .close_tab(Some("main"), false)
+        .await
+        .expect_err("the current browser may come back with its tabs");
+    assert!(
+        matches!(error, BrowserError::TabNotClosed { .. }),
+        "got {error:?}"
+    );
+    let (managed, _) = supervisor.list_tabs().await.expect("list_tabs");
+    assert_eq!(managed.len(), 1);
+}
+
+#[tokio::test]
+async fn tab_that_cannot_be_closed_stays_tracked_until_close_succeeds() {
+    let server = MockCdpServer::start().await;
+    let (mut supervisor, target_id) = open_portal_tab(&server).await;
+    supervisor
+        .open_tab(Some("other"), None, None, None, &[])
+        .await
+        .expect("open second tab");
+    server.state.lock().expect("mock state").refuse_close = true;
+
+    let single = supervisor
+        .close_tab(Some("main"), false)
+        .await
+        .expect_err("a refused close must not be reported as done");
+    assert!(
+        matches!(&single, BrowserError::TabNotClosed { tab_names, .. } if *tab_names == ["main"]),
+        "got {single:?}"
+    );
+    let all = supervisor
+        .close_tab(None, true)
+        .await
+        .expect_err("a refused close must not be reported as done");
+    assert!(
+        matches!(&all, BrowserError::TabNotClosed { tab_names, .. } if *tab_names == ["main", "other"]),
+        "got {all:?}"
+    );
+    // Opening the same name again would replace, and so forget, the tab that is still open.
+    let reopen = supervisor
+        .open_tab(Some("main"), None, None, None, &[])
+        .await
+        .expect_err("the open tab must not be replaced");
+    assert!(
+        matches!(reopen, BrowserError::TabNotClosed { .. }),
+        "got {reopen:?}"
+    );
+
+    let (managed, _) = supervisor.list_tabs().await.expect("list_tabs");
+    let names: Vec<&str> = managed.iter().map(|tab| tab.name.as_str()).collect();
+    assert_eq!(names, ["main", "other"]);
+    assert_eq!(managed[0].target_id, target_id);
+
+    server.state.lock().expect("mock state").refuse_close = false;
+    let closed = supervisor
+        .close_tab(None, true)
+        .await
+        .expect("retry closes the tabs");
+    assert_eq!(closed, ["main", "other"]);
+    let (managed, targets) = supervisor.list_tabs().await.expect("list_tabs");
+    assert_eq!(managed, [] as [oms_tool_browser::ManagedTabSummary; 0]);
+    assert_eq!(targets, [] as [oms_tool_browser::CdpTargetInfo; 0]);
+}
+
+#[tokio::test]
+async fn mode_change_reports_and_keeps_tabs_that_cannot_be_closed() {
+    let server = MockCdpServer::start().await;
+    let tool = BrowserTool::new(BrowserToolConfig::new(&server.ws_url));
+    let run = |call_id: u64, args: Value| {
+        tool.execute(
+            make_invocation(call_id, BROWSER_TOOL_ID, args, Vec::new()),
+            make_ctx(call_id),
+        )
+    };
+    run(1, json!({ "action": "open", "name": "stuck" }))
+        .await
+        .expect("open tab");
+    server.state.lock().expect("mock state").refuse_close = true;
+
+    let mode = run(2, json!({ "action": "mode", "mode": "visible" }))
+        .await
+        .expect("the mode still changes");
+    assert_eq!(mode.details_json["current_mode"], "visible");
+    assert_eq!(mode.details_json["dropped_tabs"], json!([]));
+    assert_eq!(mode.details_json["tabs_not_closed"], json!(["stuck"]));
+    assert!(
+        matches!(&mode.content_blocks[0], ContentBlock::Text { text } if text.contains("stuck")),
+        "the text must name the tab: {:?}",
+        mode.content_blocks
+    );
+
+    server.state.lock().expect("mock state").refuse_close = false;
+    let close = run(3, json!({ "action": "close", "name": "stuck" }))
+        .await
+        .expect("the kept tab can be closed later");
+    assert_eq!(close.details_json["closed_tabs"], json!(["stuck"]));
+}
+
+#[tokio::test]
+async fn denied_page_that_cannot_be_closed_stays_tracked_and_unreadable() {
+    let server = MockCdpServer::start().await;
+    let (mut supervisor, target_id) = open_portal_tab(&server).await;
+    {
+        let mut guard = server.state.lock().expect("mock state");
+        guard.show_page(&target_id, METADATA_URL);
+        guard.refuse_close = true;
+    }
+
+    for _ in 0..2 {
+        let denied = supervisor
+            .snapshot_tab(Some("main"), AriaSnapshotOptions::default(), &[])
+            .await
+            .expect_err("the page must stay unreadable");
+        assert!(
+            matches!(&denied, BrowserError::RedirectOriginDenied { reason, .. } if reason.contains("may still be open")),
+            "got {denied:?}"
+        );
+    }
+    let (managed, _) = supervisor.list_tabs().await.expect("list_tabs");
+    assert_eq!(managed.len(), 1);
+}
+
+#[tokio::test]
+async fn closing_a_tab_the_user_already_closed_succeeds() {
+    let server = MockCdpServer::start().await;
+    let (mut supervisor, _) = open_portal_tab(&server).await;
+    {
+        let mut guard = server.state.lock().expect("mock state");
+        guard.open_targets.clear();
+        guard.refuse_close = true;
+    }
+    let closed = supervisor
+        .close_tab(Some("main"), false)
+        .await
+        .expect("the target is gone, so the tab is closed");
+    assert_eq!(closed, ["main"]);
+}
+
 #[tokio::test]
 async fn allowlisted_cross_origin_redirect_succeeds_only_when_explicitly_authorized() {
     let server = MockCdpServer::start_with_redirects(vec![(
@@ -926,6 +1522,22 @@ async fn allowlisted_cross_origin_redirect_succeeds_only_when_explicitly_authori
         .expect("explicitly allowlisted + granted SSO redirect must succeed");
     assert_eq!(summary.url, "https://sso.example.com/oauth/authorize");
     assert_eq!(summary.origin.as_deref(), Some("https://sso.example.com"));
+
+    // The sign-in page can be read, and may send the tab back to the app that was opened.
+    for page in [
+        "https://sso.example.com/oauth/consent",
+        "https://app.example.com/dashboard",
+    ] {
+        server
+            .state
+            .lock()
+            .expect("mock state")
+            .show_page(&summary.target_id, page);
+        supervisor
+            .snapshot_tab(Some("sso"), AriaSnapshotOptions::default(), &caps)
+            .await
+            .expect("both origins are authorized for this navigation");
+    }
 }
 
 #[tokio::test]

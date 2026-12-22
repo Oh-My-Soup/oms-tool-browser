@@ -1,7 +1,8 @@
 //! Real async Chrome `DevTools` Protocol (CDP) WebSocket client over `tokio-tungstenite`.
 //!
 //! Multiplexes typed CDP JSON-RPC commands (`Target.createTarget`, `Target.getTargets`,
-//! `Target.closeTarget`, `Page.enable`, `Page.navigate`, `Emulation.setDeviceMetricsOverride`,
+//! `Target.closeTarget`, `Page.enable`, `Page.navigate`, `Page.getFrameTree`,
+//! `Emulation.setDeviceMetricsOverride`,
 //! `Accessibility.getFullAXTree`, `DOM.resolveNode`, `DOM.getBoxModel`,
 //! `Input.dispatchMouseEvent`, `Input.dispatchKeyEvent`, `Runtime.evaluate`,
 //! `Page.captureScreenshot`) and streams async CDP events (`Page.frameNavigated`,
@@ -252,6 +253,11 @@ impl CdpClient {
         &self.ws_url
     }
 
+    /// Whether the WebSocket connection is known to be dead, so no further command can succeed.
+    pub fn is_closed(&self) -> bool {
+        self.outbound_tx.is_closed()
+    }
+
     /// Subscribe to live async CDP events (`Page.frameNavigated`, `Page.loadEventFired`, etc.).
     pub fn subscribe_events(&self) -> broadcast::Receiver<CdpEvent> {
         self.events_tx.subscribe()
@@ -367,10 +373,14 @@ impl CdpClient {
         let res = self
             .send_command("Target.getTargets", json!({}), None)
             .await?;
+        // An empty list means that no target is open, so a reply without one must not read as empty.
         let arr = res
             .get("targetInfos")
             .cloned()
-            .unwrap_or_else(|| Value::Array(Vec::new()));
+            .ok_or_else(|| BrowserError::CdpProtocol {
+                code: None,
+                message: "Target.getTargets response missing `targetInfos`".to_owned(),
+            })?;
         serde_json::from_value(arr).map_err(|error| BrowserError::CdpProtocol {
             code: None,
             message: format!("malformed Target.getTargets payload: {error}"),
@@ -391,6 +401,25 @@ impl CdpClient {
             .send_command("Page.enable", json!({}), session_id)
             .await?;
         Ok(())
+    }
+
+    /// `Page.getFrameTree` -> returns the URL of the document the main frame shows right now.
+    ///
+    /// `Target.getTargets` is not enough for this: it can already report the URL of a navigation
+    /// whose document has not replaced the old one yet.
+    pub async fn page_main_frame_url(
+        &self,
+        session_id: Option<&str>,
+    ) -> Result<String, BrowserError> {
+        let res = self
+            .send_command("Page.getFrameTree", json!({}), session_id)
+            .await?;
+        res.pointer("/frameTree/frame")
+            .and_then(frame_document_url)
+            .ok_or_else(|| BrowserError::CdpProtocol {
+                code: None,
+                message: "Page.getFrameTree response missing the main frame `url`".to_owned(),
+            })
     }
 
     /// `Page.stopLoading` best-effort abort on the target session.
@@ -499,9 +528,9 @@ impl CdpClient {
                     if ev.method == "Page.frameNavigated" {
                         let nav_url = ev
                             .params
-                            .pointer("/frame/url")
-                            .or_else(|| ev.params.get("url"))
-                            .and_then(Value::as_str)
+                            .get("frame")
+                            .and_then(frame_address)
+                            .or_else(|| ev.params.get("url").and_then(Value::as_str))
                             .unwrap_or("");
                         if !nav_url.is_empty() {
                             match policy.reauthorize_frame_navigated(
@@ -815,6 +844,43 @@ impl CdpClient {
                 message: "Page.captureScreenshot response missing base64 `data`".to_owned(),
             })
     }
+}
+
+/// Address a CDP `Page.Frame` stands for. When a page fails to load, Chromium shows its own error
+/// page and puts the address that failed in `unreachableUrl`.
+fn frame_address(frame: &Value) -> Option<&str> {
+    let url = frame.get("url").and_then(Value::as_str)?;
+    if url.starts_with("chrome-error:") {
+        if let Some(failed_url) = frame.get("unreachableUrl").and_then(Value::as_str) {
+            return Some(failed_url);
+        }
+    }
+    Some(url)
+}
+
+/// Document URL of a CDP `Page.Frame`. Chromium reports the initial empty document as `:`.
+fn frame_document_url(frame: &Value) -> Option<String> {
+    let url = frame_address(frame)?;
+    if matches!(url, "" | ":") {
+        return Some("about:blank".to_owned());
+    }
+    let fragment = frame
+        .get("urlFragment")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    Some(format!("{url}{fragment}"))
+}
+
+/// URL committed by a main-frame `Page.frameNavigated` event, or `None` for any other event.
+pub(crate) fn main_frame_navigation_url(event: &CdpEvent) -> Option<String> {
+    if event.method != "Page.frameNavigated" {
+        return None;
+    }
+    let frame = event.params.get("frame")?;
+    if frame.get("parentId").is_some() {
+        return None;
+    }
+    frame_document_url(frame)
 }
 
 fn handle_incoming_json(

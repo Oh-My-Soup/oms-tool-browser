@@ -8,6 +8,8 @@
 //!   `metadata.google.internal`, `fd00:ec2::254`, `[fe80::]/10`, `0.0.0.0`) prior to `Page.navigate`.
 //! - Live `Page.frameNavigated` redirect origin re-verification (`B5`): cross-origin redirects to
 //!   ungranted origins immediately abort loading, close the CDP target, and return `RedirectOriginDenied`.
+//! - Every later page operation checks the document the main frame shows at that moment, so a page that
+//!   leaves the allowed origins after loading is closed and none of its content is returned.
 //! - Arbitrary JS execution (`evaluate`) is strictly gated behind `BrowserEval` (`browser-eval`,
 //!   `SchedulingClass::Exec` + `ApprovalSeverity::High`).
 

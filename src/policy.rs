@@ -731,7 +731,8 @@ impl BrowserSecurityPolicy {
         })
     }
 
-    /// Re-verify every `Page.frameNavigated` event URL during navigation (RFC-0001 `B5`).
+    /// Re-verify every `Page.frameNavigated` event URL during navigation (RFC-0001 `B5`), and the
+    /// document a tab shows before and after each later page operation.
     ///
     /// If the page redirects to an SSRF endpoint, a forbidden scheme (`file://`, etc.), or
     /// cross-origin to an ungranted domain (including transitioning from `http(s)` to `data:`),

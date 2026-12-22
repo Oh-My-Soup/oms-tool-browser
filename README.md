@@ -17,6 +17,8 @@ The tool does not launch a browser. Start a Chromium-based browser with remote d
 
 - Running JavaScript needs a separate `browser-eval` grant, which the `browser` tool does not request.
 - Page URLs must be `http` or `https` on a granted origin. Loopback, private network and cloud metadata addresses in the URL are refused, but hostnames are not resolved to check where they point.
+- A page can also leave its granted origin later, through a script or a link. The tool checks the page's address before every page action and again before it returns page content. If the origin is not granted, it closes the tab and returns an error. A link to another granted origin keeps working.
+- If the browser does not confirm that a tab closed, the tab stays in the `tabs` list. `close` then returns an error, and `mode` lists the tab under `tabs_not_closed`. A tab from an earlier `cdp_ws_url` counts as closed when that address refuses the connection.
 - `oms-next` currently grants no web origins to this tool, so `open` with a URL and `navigate` are refused there.
 - Screenshots and viewports are capped at 1280x896.
 

@@ -43,6 +43,16 @@ pub enum BrowserError {
     #[error("[TabNotFound] managed browser tab `{tab_name}` is not open")]
     TabNotFound { tab_name: String },
 
+    /// The browser did not confirm that a tab closed, so the tab stays managed.
+    #[error(
+        "[TabNotClosed] could not confirm that these browser tabs closed: {}. They are still listed by `tabs`, so `close` can be retried. Cause: {reason}",
+        .tab_names.join(", ")
+    )]
+    TabNotClosed {
+        tab_names: Vec<String>,
+        reason: String,
+    },
+
     /// CDP JSON-RPC server returned a protocol error payload.
     #[error("[CdpProtocol] CDP error (code={code:?}): {message}")]
     CdpProtocol { code: Option<i64>, message: String },
@@ -79,7 +89,8 @@ impl From<BrowserError> for SdkError {
             }
             BrowserError::InvalidArgument(_) => SdkError::InvalidArgument(err.to_string()),
             BrowserError::Cancelled(_) => SdkError::Cancelled(err.to_string()),
-            BrowserError::CdpProtocol { .. }
+            BrowserError::TabNotClosed { .. }
+            | BrowserError::CdpProtocol { .. }
             | BrowserError::CdpTransport(_)
             | BrowserError::Timeout { .. } => SdkError::Internal(err.to_string()),
         }

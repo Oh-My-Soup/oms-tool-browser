@@ -16,14 +16,20 @@ use oms_sdk::{SdkError, Tool, ToolExecutionContext};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio::sync::Mutex;
+use tokio::sync::{
+    Mutex,
+    broadcast::{Receiver, error::TryRecvError},
+};
 
 use crate::{
     aria::{
         AriaRefTarget, AriaSnapshotOptions, CompiledAriaSnapshot, compile_aria_snapshot,
         parse_aria_ref_selector,
     },
-    cdp::{CdpClient, CdpTargetInfo, DispatchKeyEventParams, ViewportClip},
+    cdp::{
+        CdpClient, CdpEvent, CdpTargetInfo, DispatchKeyEventParams, ViewportClip,
+        main_frame_navigation_url,
+    },
     error::BrowserError,
     policy::{
         BROWSER_EVAL_CAPABILITY_HANDLE, BROWSER_NAV_CAPABILITY_HANDLE, BrowserActionKind,
@@ -221,10 +227,17 @@ pub struct ManagedTabSummary {
 
 struct ManagedTab {
     name: String,
+    /// Endpoint of the browser that owns the target. `open` can switch the supervisor to another.
+    cdp_ws_url: String,
     target_id: String,
     session_id: Option<String>,
     url: String,
     origin: Option<NormalizedOrigin>,
+    /// Origin of the last document that was verified in this tab. A slow navigation leaves the
+    /// old document in place, so this can differ from `navigation_origin`.
+    document_origin: Option<NormalizedOrigin>,
+    /// Origin that the latest navigation was authorized for. `redirect_policy` applies to it.
+    navigation_origin: Option<NormalizedOrigin>,
     redirect_policy: RedirectPolicy,
     mode: BrowserMode,
     viewport: BrowserViewport,
@@ -245,6 +258,86 @@ impl ManagedTab {
             mode: self.mode,
             viewport: self.viewport,
             snapshot_ref_count: self.aria_refs.len(),
+        }
+    }
+
+    /// Accept `url` as the document shown in this tab, or explain why it is not allowed.
+    ///
+    /// The tab may stay on the origin it already shows. Any other origin must be one that the
+    /// latest navigation could have reached, or one that `navigate` would accept now.
+    fn admit_document(
+        &mut self,
+        policy: &BrowserSecurityPolicy,
+        url: &str,
+        granted_caps: &[CapabilitySpec],
+    ) -> Result<(), BrowserError> {
+        if url.split('#').next() == Some("about:blank") {
+            // An empty page has no origin of its own, so the origins above stay as they are.
+            url.clone_into(&mut self.url);
+            self.origin = None;
+            return Ok(());
+        }
+        let origin = policy
+            .reauthorize_frame_navigated(
+                self.document_origin.as_ref(),
+                &RedirectPolicy::DenyAll,
+                url,
+                granted_caps,
+            )
+            .or_else(|_| {
+                policy.reauthorize_frame_navigated(
+                    self.navigation_origin.as_ref(),
+                    &self.redirect_policy,
+                    url,
+                    granted_caps,
+                )
+            })
+            .or_else(
+                |denial| match policy.authorize_initial_navigation(url, granted_caps) {
+                    Ok((Some(origin), _)) => Ok(Some(origin)),
+                    // A `data:` URL has no origin. A web page must not lead to one.
+                    Ok((None, _)) | Err(_) => Err(denial),
+                },
+            )?;
+        url.clone_into(&mut self.url);
+        self.origin.clone_from(&origin);
+        self.document_origin = origin;
+        Ok(())
+    }
+}
+
+/// Connection state of one page operation, from its first origin check to its last.
+struct PageAccess {
+    client: CdpClient,
+    session_id: Option<String>,
+    events: Receiver<CdpEvent>,
+}
+
+impl PageAccess {
+    /// Main-frame navigations that committed since the last call.
+    fn take_navigations(&mut self) -> Result<Vec<String>, BrowserError> {
+        let mut urls = Vec::new();
+        loop {
+            match self.events.try_recv() {
+                Ok(event) => {
+                    let other_tab = matches!(
+                        (self.session_id.as_deref(), event.session_id.as_deref()),
+                        (Some(ours), Some(theirs)) if ours != theirs
+                    );
+                    if !other_tab {
+                        urls.extend(main_frame_navigation_url(&event));
+                    }
+                }
+                Err(TryRecvError::Empty | TryRecvError::Closed) => return Ok(urls),
+                Err(TryRecvError::Lagged(skipped)) => {
+                    return Err(BrowserError::CdpProtocol {
+                        code: None,
+                        message: format!(
+                            "missed {skipped} browser event(s), so the page origin could not be checked; try again"
+                        ),
+                    });
+                }
+            }
         }
     }
 }
@@ -268,6 +361,9 @@ pub struct ModeChangeOutcome {
     pub previous_mode: BrowserMode,
     pub current_mode: BrowserMode,
     pub dropped_tabs: Vec<String>,
+    /// Tabs of the previous mode that may still be open. They stay managed so they can be closed.
+    #[serde(default)]
+    pub tabs_not_closed: Vec<String>,
 }
 
 /// Instance-scoped pure-Rust browser supervisor managing CDP connections, tab sessions,
@@ -339,7 +435,7 @@ impl BrowserSupervisor {
             _ => self.config.cdp_ws_url.as_str(),
         };
 
-        if let Some(existing) = &self.client {
+        if let Some(existing) = self.client.as_ref().filter(|client| !client.is_closed()) {
             return Ok(existing.clone());
         }
 
@@ -368,29 +464,25 @@ impl BrowserSupervisor {
             .clamp_coordinate_safe();
 
         // Pre-authorize initial URL BEFORE opening any CDP target!
-        let pre_auth = match url
+        let initial_url = url
             .map(str::trim)
-            .filter(|candidate| !candidate.is_empty() && *candidate != "about:blank")
-        {
-            Some(target_url) => {
-                let (orig, redir) = self
-                    .config
-                    .policy
-                    .authorize_initial_navigation(target_url, granted_caps)?;
-                Some((target_url.to_owned(), orig, redir))
-            }
-            None => None,
-        };
+            .filter(|candidate| !candidate.is_empty() && *candidate != "about:blank");
+        if let Some(target_url) = initial_url {
+            self.config
+                .policy
+                .authorize_initial_navigation(target_url, granted_caps)?;
+        }
 
         let client = self.ensure_client(cdp_ws_url).await?;
 
         // Close any previous tab under the same name first.
-        if let Some(old) = self.tabs.remove(&tab_name) {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "best-effort cleanup; the tab is already dropped from the session map"
-            )]
-            let _ = client.target_close_target(&old.target_id).await;
+        if self.tabs.contains_key(&tab_name) {
+            self.close_managed_tab(&tab_name).await.map_err(|error| {
+                BrowserError::TabNotClosed {
+                    tab_names: vec![tab_name.clone()],
+                    reason: error.to_string(),
+                }
+            })?;
         }
 
         let target_id = client.target_create_target("about:blank").await?;
@@ -406,43 +498,31 @@ impl BrowserSupervisor {
             )
             .await?;
 
-        let mut tab = ManagedTab {
+        let tab = ManagedTab {
             name: tab_name.clone(),
-            target_id: target_id.clone(),
-            session_id: session_id.clone(),
+            cdp_ws_url: self.config.cdp_ws_url.clone(),
+            target_id,
+            session_id,
             url: "about:blank".to_owned(),
             origin: None,
+            document_origin: None,
+            navigation_origin: None,
             redirect_policy: self.config.policy.default_redirect_policy.clone(),
             mode: self.mode,
             viewport: safe_viewport,
             aria_refs: BTreeMap::new(),
         };
 
-        if let Some((target_url, init_origin, redir_policy)) = pre_auth {
-            let verified = client
-                .navigate_verified(
-                    &target_id,
-                    session_id.as_deref(),
-                    &target_url,
-                    init_origin.as_ref(),
-                    &redir_policy,
-                    &self.config.policy,
-                    granted_caps,
-                    Duration::from_millis(self.config.navigation_wait_ms),
-                )
-                .await?;
-            tab.url = verified.final_url;
-            tab.origin = verified
-                .final_origin
-                .as_deref()
-                .and_then(|origin| NormalizedOrigin::parse(origin).ok())
-                .or(init_origin);
-            tab.redirect_policy = redir_policy;
-        }
-
+        // Track the tab before navigating, so that a failed navigation cannot leave it forgotten.
         let summary = tab.summary();
-        self.tabs.insert(tab_name, tab);
-        Ok(summary)
+        self.tabs.insert(tab_name.clone(), tab);
+        match initial_url {
+            Some(target_url) => {
+                self.navigate_tab(Some(&tab_name), target_url, granted_caps)
+                    .await
+            }
+            None => Ok(summary),
+        }
     }
 
     /// Navigate an existing managed tab to `url`, enforcing pre-flight SSRF & `NetworkConnect`
@@ -461,21 +541,26 @@ impl BrowserSupervisor {
             .policy
             .authorize_initial_navigation(url, granted_caps)?;
 
+        if !self.tabs.contains_key(&tab_name) {
+            return Err(BrowserError::TabNotFound { tab_name });
+        }
+        let client = self.ensure_client(None).await?;
         let (target_id, session_id) = {
             let tab = self
                 .tabs
-                .get(&tab_name)
+                .get_mut(&tab_name)
                 .ok_or_else(|| BrowserError::TabNotFound {
                     tab_name: tab_name.clone(),
                 })?;
+            // Set before navigating: the page can still arrive after the wait below gave up.
+            tab.navigation_origin.clone_from(&init_origin);
+            tab.redirect_policy.clone_from(&redir_policy);
             (tab.target_id.clone(), tab.session_id.clone())
         };
 
-        let client = self.ensure_client(None).await?;
-
         // 2. Navigate with live `Page.frameNavigated` re-verification.
-        // If `navigate_verified` returns `RedirectOriginDenied`, it has ALREADY closed `target_id`
-        // on the CDP server — remove the closed tab from our session map too!
+        // `navigate_verified` tries to close `target_id` before it returns `RedirectOriginDenied`,
+        // but does not report whether that worked, so the tab is dropped only once that is known.
         match client
             .navigate_verified(
                 &target_id,
@@ -502,17 +587,164 @@ impl BrowserSupervisor {
                     .as_deref()
                     .and_then(|origin| NormalizedOrigin::parse(origin).ok())
                     .or(init_origin);
-                tab.redirect_policy = redir_policy;
+                if verified.frame_navigations_verified > 0 {
+                    tab.document_origin.clone_from(&tab.origin);
+                }
                 // Invalidate stale ARIA refs from prior document!
                 tab.aria_refs.clear();
                 Ok(tab.summary())
             }
             Err(err @ BrowserError::RedirectOriginDenied { .. }) => {
-                self.tabs.remove(&tab_name);
-                Err(err)
+                Err(self.close_denied_tab(&tab_name, err).await)
             }
             Err(other) => Err(other),
         }
+    }
+
+    /// Start an operation on a page, after checking that its current document is allowed.
+    ///
+    /// Before returning anything read from the page, call [`Self::check_page_origin`] again: the
+    /// page can navigate at any time, and it did not have to be the checked document that answered.
+    async fn begin_page_access(
+        &mut self,
+        tab_name: &str,
+        granted_caps: &[CapabilitySpec],
+    ) -> Result<PageAccess, BrowserError> {
+        let session_id = self
+            .tabs
+            .get(tab_name)
+            .ok_or_else(|| BrowserError::TabNotFound {
+                tab_name: tab_name.to_owned(),
+            })?
+            .session_id
+            .clone();
+        let client = self.ensure_client(None).await?;
+        let mut access = PageAccess {
+            events: client.subscribe_events(),
+            client,
+            session_id,
+        };
+        self.check_page_origin(tab_name, granted_caps, &mut access)
+            .await?;
+        Ok(access)
+    }
+
+    /// Check every document the tab has shown since the last check, including the current one.
+    /// Closes the tab if any of them is on an origin that is not allowed.
+    async fn check_page_origin(
+        &mut self,
+        tab_name: &str,
+        granted_caps: &[CapabilitySpec],
+        access: &mut PageAccess,
+    ) -> Result<(), BrowserError> {
+        let current_url = access
+            .client
+            .page_main_frame_url(access.session_id.as_deref())
+            .await?;
+        let mut shown_urls = access.take_navigations()?;
+        shown_urls.push(current_url);
+
+        let tab = self
+            .tabs
+            .get_mut(tab_name)
+            .ok_or_else(|| BrowserError::TabNotFound {
+                tab_name: tab_name.to_owned(),
+            })?;
+        let verdict = shown_urls
+            .iter()
+            .try_for_each(|url| tab.admit_document(&self.config.policy, url, granted_caps));
+        match verdict {
+            Ok(()) => Ok(()),
+            Err(denial) => Err(self.close_denied_tab(tab_name, denial).await),
+        }
+    }
+
+    /// Close a tab whose page is not allowed, and return `denial` for the caller to report.
+    async fn close_denied_tab(&mut self, tab_name: &str, denial: BrowserError) -> BrowserError {
+        let Err(close_error) = self.close_managed_tab(tab_name).await else {
+            return denial;
+        };
+        match denial {
+            BrowserError::RedirectOriginDenied {
+                from_origin,
+                to_url,
+                reason,
+            } => BrowserError::RedirectOriginDenied {
+                from_origin,
+                to_url,
+                reason: format!(
+                    "{reason}; the tab may still be open, because closing it could not be confirmed: {close_error}"
+                ),
+            },
+            other => other,
+        }
+    }
+
+    /// Close a tab in the browser, and forget it only once its target is known to be gone.
+    async fn close_managed_tab(&mut self, tab_name: &str) -> Result<(), BrowserError> {
+        let (target_id, cdp_ws_url) = {
+            let tab = self
+                .tabs
+                .get(tab_name)
+                .ok_or_else(|| BrowserError::TabNotFound {
+                    tab_name: tab_name.to_owned(),
+                })?;
+            (tab.target_id.clone(), tab.cdp_ws_url.clone())
+        };
+        let client = if cdp_ws_url == self.config.cdp_ws_url {
+            self.ensure_client(None).await?
+        } else {
+            let connected = CdpClient::connect(
+                &cdp_ws_url,
+                Duration::from_millis(self.config.command_timeout_ms),
+            )
+            .await;
+            match connected {
+                Ok(client) => client,
+                // The supervisor has moved on to another browser and nothing answers at the old
+                // address any more, so that browser and its tabs are gone.
+                Err(BrowserError::CdpTransport(_)) => {
+                    self.tabs.remove(tab_name);
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            }
+        };
+
+        let refusal = match client.target_close_target(&target_id).await {
+            Ok(true) => None,
+            Ok(false) => Some(BrowserError::CdpProtocol {
+                code: None,
+                message: "the browser refused to close the tab".to_owned(),
+            }),
+            Err(error @ BrowserError::CdpProtocol { .. }) => Some(error),
+            Err(error) => return Err(error),
+        };
+        if let Some(error) = refusal {
+            // The browser also refuses when the target is already gone, for example because the
+            // user closed the tab.
+            let targets = client.target_get_targets().await?;
+            if targets.iter().any(|target| target.target_id == target_id) {
+                return Err(error);
+            }
+        }
+        self.tabs.remove(tab_name);
+        Ok(())
+    }
+
+    /// Try to close every managed tab. Returns the names of the closed tabs, and the names of the
+    /// others with the reason.
+    async fn close_all_tabs(&mut self) -> (Vec<String>, Vec<(String, BrowserError)>) {
+        let mut closed = Vec::new();
+        let mut not_closed = Vec::new();
+        let tab_names: Vec<String> = self.tabs.keys().cloned().collect();
+        for tab_name in tab_names {
+            match self.close_managed_tab(&tab_name).await {
+                Ok(()) => closed.push(tab_name),
+                Err(error) => not_closed.push((tab_name, error)),
+            }
+        }
+        (closed, not_closed)
     }
 
     /// Capture an ARIA accessibility tree snapshot (`Accessibility.getFullAXTree`), compiling
@@ -521,21 +753,15 @@ impl BrowserSupervisor {
         &mut self,
         name: Option<&str>,
         options: AriaSnapshotOptions,
+        granted_caps: &[CapabilitySpec],
     ) -> Result<CompiledAriaSnapshot, BrowserError> {
         let tab_name = normalize_tab_name(name);
-        let session_id = {
-            let tab = self
-                .tabs
-                .get(&tab_name)
-                .ok_or_else(|| BrowserError::TabNotFound {
-                    tab_name: tab_name.clone(),
-                })?;
-            tab.session_id.clone()
-        };
-
-        let client = self.ensure_client(None).await?;
-        let raw_nodes = client
-            .accessibility_get_full_ax_tree(session_id.as_deref())
+        let mut access = self.begin_page_access(&tab_name, granted_caps).await?;
+        let raw_nodes = access
+            .client
+            .accessibility_get_full_ax_tree(access.session_id.as_deref())
+            .await?;
+        self.check_page_origin(&tab_name, granted_caps, &mut access)
             .await?;
         let compiled = compile_aria_snapshot(&raw_nodes, options);
 
@@ -615,19 +841,17 @@ impl BrowserSupervisor {
         name: Option<&str>,
         aria_ref: Option<&str>,
         coords: Option<(f64, f64)>,
+        granted_caps: &[CapabilitySpec],
     ) -> Result<Value, BrowserError> {
         let tab_name = normalize_tab_name(name);
 
         match (aria_ref, coords) {
             (Some(raw_ref), _) => {
+                let access = self.begin_page_access(&tab_name, granted_caps).await?;
                 let (target, x, y) = self.resolve_ref_click_point(&tab_name, raw_ref).await?;
-                let session_id = self
-                    .tabs
-                    .get(&tab_name)
-                    .and_then(|tab| tab.session_id.clone());
-                let client = self.ensure_client(None).await?;
-                client
-                    .dispatch_left_click(session_id.as_deref(), x, y)
+                access
+                    .client
+                    .dispatch_left_click(access.session_id.as_deref(), x, y)
                     .await?;
                 Ok(json!({
                     "tab": tab_name,
@@ -640,19 +864,18 @@ impl BrowserSupervisor {
                 }))
             }
             (None, Some((x, y))) => {
-                let (session_id, viewport) = {
-                    let tab =
-                        self.tabs
-                            .get(&tab_name)
-                            .ok_or_else(|| BrowserError::TabNotFound {
-                                tab_name: tab_name.clone(),
-                            })?;
-                    (tab.session_id.clone(), tab.viewport)
-                };
+                let viewport = self
+                    .tabs
+                    .get(&tab_name)
+                    .ok_or_else(|| BrowserError::TabNotFound {
+                        tab_name: tab_name.clone(),
+                    })?
+                    .viewport;
                 validate_viewport_point(x, y, viewport)?;
-                let client = self.ensure_client(None).await?;
-                client
-                    .dispatch_left_click(session_id.as_deref(), x, y)
+                let access = self.begin_page_access(&tab_name, granted_caps).await?;
+                access
+                    .client
+                    .dispatch_left_click(access.session_id.as_deref(), x, y)
                     .await?;
                 Ok(json!({
                     "tab": tab_name,
@@ -673,34 +896,25 @@ impl BrowserSupervisor {
         name: Option<&str>,
         aria_ref: Option<&str>,
         text: &str,
+        granted_caps: &[CapabilitySpec],
     ) -> Result<Value, BrowserError> {
         let tab_name = normalize_tab_name(name);
+        let mut access = self.begin_page_access(&tab_name, granted_caps).await?;
         let focused_ref = if let Some(raw_ref) = aria_ref {
             let (target, x, y) = self.resolve_ref_click_point(&tab_name, raw_ref).await?;
-            let session_id = self
-                .tabs
-                .get(&tab_name)
-                .and_then(|tab| tab.session_id.clone());
-            let client = self.ensure_client(None).await?;
-            client
-                .dispatch_left_click(session_id.as_deref(), x, y)
+            access
+                .client
+                .dispatch_left_click(access.session_id.as_deref(), x, y)
+                .await?;
+            // The click itself can make the page navigate.
+            self.check_page_origin(&tab_name, granted_caps, &mut access)
                 .await?;
             Some(target.aria_ref)
         } else {
-            if !self.tabs.contains_key(&tab_name) {
-                return Err(BrowserError::TabNotFound {
-                    tab_name: tab_name.clone(),
-                });
-            }
             None
         };
 
-        let session_id = self
-            .tabs
-            .get(&tab_name)
-            .and_then(|tab| tab.session_id.clone());
-        let client = self.ensure_client(None).await?;
-        dispatch_text_keys(&client, session_id.as_deref(), text).await?;
+        dispatch_text_keys(&access.client, access.session_id.as_deref(), text).await?;
 
         Ok(json!({
             "tab": tab_name,
@@ -715,18 +929,19 @@ impl BrowserSupervisor {
         name: Option<&str>,
         aria_ref: &str,
         value: &str,
+        granted_caps: &[CapabilitySpec],
     ) -> Result<Value, BrowserError> {
         let tab_name = normalize_tab_name(name);
+        let mut access = self.begin_page_access(&tab_name, granted_caps).await?;
         let (target, x, y) = self.resolve_ref_click_point(&tab_name, aria_ref).await?;
-        let session_id = self
-            .tabs
-            .get(&tab_name)
-            .and_then(|tab| tab.session_id.clone());
-        let client = self.ensure_client(None).await?;
 
         // Focus element via left click, clear existing text via Backspace key events, then type `value`.
-        client
-            .dispatch_left_click(session_id.as_deref(), x, y)
+        access
+            .client
+            .dispatch_left_click(access.session_id.as_deref(), x, y)
+            .await?;
+        // The click itself can make the page navigate.
+        self.check_page_origin(&tab_name, granted_caps, &mut access)
             .await?;
 
         let clear_len = target
@@ -735,9 +950,9 @@ impl BrowserSupervisor {
             .map_or(1, |text| text.chars().count())
             .max(1);
         for _ in 0..clear_len {
-            dispatch_named_key(&client, session_id.as_deref(), "Backspace").await?;
+            dispatch_named_key(&access.client, access.session_id.as_deref(), "Backspace").await?;
         }
-        dispatch_text_keys(&client, session_id.as_deref(), value).await?;
+        dispatch_text_keys(&access.client, access.session_id.as_deref(), value).await?;
 
         if let Some(tab) = self.tabs.get_mut(&tab_name) {
             if let Some(entry) = tab.aria_refs.get_mut(&target.aria_ref) {
@@ -758,6 +973,7 @@ impl BrowserSupervisor {
         name: Option<&str>,
         aria_ref: Option<&str>,
         key: &str,
+        granted_caps: &[CapabilitySpec],
     ) -> Result<Value, BrowserError> {
         if key.trim().is_empty() {
             return Err(BrowserError::InvalidArgument(
@@ -765,28 +981,20 @@ impl BrowserSupervisor {
             ));
         }
         let tab_name = normalize_tab_name(name);
+        let mut access = self.begin_page_access(&tab_name, granted_caps).await?;
         if let Some(raw_ref) = aria_ref {
             let (_, x, y) = self.resolve_ref_click_point(&tab_name, raw_ref).await?;
-            let session_id = self
-                .tabs
-                .get(&tab_name)
-                .and_then(|tab| tab.session_id.clone());
-            let client = self.ensure_client(None).await?;
-            client
-                .dispatch_left_click(session_id.as_deref(), x, y)
+            access
+                .client
+                .dispatch_left_click(access.session_id.as_deref(), x, y)
                 .await?;
-        } else if !self.tabs.contains_key(&tab_name) {
-            return Err(BrowserError::TabNotFound {
-                tab_name: tab_name.clone(),
-            });
+            // The click itself can make the page navigate.
+            self.check_page_origin(&tab_name, granted_caps, &mut access)
+                .await?;
         }
 
-        let session_id = self
-            .tabs
-            .get(&tab_name)
-            .and_then(|tab| tab.session_id.clone());
-        let client = self.ensure_client(None).await?;
-        let canonical_key = dispatch_named_key(&client, session_id.as_deref(), key.trim()).await?;
+        let canonical_key =
+            dispatch_named_key(&access.client, access.session_id.as_deref(), key.trim()).await?;
 
         Ok(json!({
             "tab": tab_name,
@@ -812,19 +1020,12 @@ impl BrowserSupervisor {
         }
 
         let tab_name = normalize_tab_name(name);
-        let session_id = {
-            let tab = self
-                .tabs
-                .get(&tab_name)
-                .ok_or_else(|| BrowserError::TabNotFound {
-                    tab_name: tab_name.clone(),
-                })?;
-            tab.session_id.clone()
-        };
-
-        let client = self.ensure_client(None).await?;
-        let eval_res = client
-            .runtime_evaluate(session_id.as_deref(), expression, true, true)
+        let mut access = self.begin_page_access(&tab_name, granted_caps).await?;
+        let eval_res = access
+            .client
+            .runtime_evaluate(access.session_id.as_deref(), expression, true, true)
+            .await?;
+        self.check_page_origin(&tab_name, granted_caps, &mut access)
             .await?;
 
         if let Some(exc) = eval_res.exception_text {
@@ -850,6 +1051,7 @@ impl BrowserSupervisor {
         &mut self,
         name: Option<&str>,
         format: Option<&str>,
+        granted_caps: &[CapabilitySpec],
     ) -> Result<BrowserScreenshot, BrowserError> {
         let tab_name = normalize_tab_name(name);
         let img_format = match format.unwrap_or("png").trim().to_ascii_lowercase().as_str() {
@@ -863,7 +1065,7 @@ impl BrowserSupervisor {
             }
         };
 
-        let (session_id, safe_viewport) = {
+        let safe_viewport = {
             let tab = self
                 .tabs
                 .get_mut(&tab_name)
@@ -871,13 +1073,14 @@ impl BrowserSupervisor {
                     tab_name: tab_name.clone(),
                 })?;
             tab.viewport = tab.viewport.clamp_coordinate_safe();
-            (tab.session_id.clone(), tab.viewport)
+            tab.viewport
         };
 
-        let client = self.ensure_client(None).await?;
-        client
+        let mut access = self.begin_page_access(&tab_name, granted_caps).await?;
+        access
+            .client
             .set_viewport_metrics(
-                session_id.as_deref(),
+                access.session_id.as_deref(),
                 safe_viewport.width,
                 safe_viewport.height,
                 safe_viewport.scale,
@@ -892,8 +1095,11 @@ impl BrowserSupervisor {
             height: f64::from(safe_viewport.height),
             scale: 1.0,
         };
-        let b64 = client
-            .page_capture_screenshot(session_id.as_deref(), img_format, Some(clip))
+        let b64 = access
+            .client
+            .page_capture_screenshot(access.session_id.as_deref(), img_format, Some(clip))
+            .await?;
+        self.check_page_origin(&tab_name, granted_caps, &mut access)
             .await?;
         let raw_bytes = base64::engine::general_purpose::STANDARD
             .decode(b64.trim())
@@ -944,28 +1150,20 @@ impl BrowserSupervisor {
     ///
     /// Chromium/CDP browser instances cannot toggle display mode in-place on live targets,
     /// so transitioning between `headless` and `visible` drops/closes existing managed tabs
-    /// and configures subsequent `open` calls to run in `new_mode`.
+    /// and configures subsequent `open` calls to run in `new_mode`. Tabs that could not be closed
+    /// stay managed and are listed in [`ModeChangeOutcome::tabs_not_closed`].
     pub async fn apply_mode_change(
         &mut self,
         new_mode: BrowserMode,
     ) -> Result<ModeChangeOutcome, BrowserError> {
         let previous_mode = self.mode;
         let mut dropped_tabs = Vec::new();
+        let mut tabs_not_closed = Vec::new();
 
         if previous_mode != new_mode {
-            let old_tabs = std::mem::take(&mut self.tabs);
-            if let Some(client) = &self.client {
-                for (tab_name, tab) in old_tabs {
-                    #[expect(
-                        clippy::let_underscore_must_use,
-                        reason = "best-effort cleanup; the tab is already dropped from the session map"
-                    )]
-                    let _ = client.target_close_target(&tab.target_id).await;
-                    dropped_tabs.push(tab_name);
-                }
-            } else {
-                dropped_tabs.extend(old_tabs.into_keys());
-            }
+            let (closed, not_closed) = self.close_all_tabs().await;
+            dropped_tabs = closed;
+            tabs_not_closed.extend(not_closed.into_iter().map(|(tab_name, _)| tab_name));
             self.mode = new_mode;
         }
 
@@ -973,47 +1171,49 @@ impl BrowserSupervisor {
             previous_mode,
             current_mode: self.mode,
             dropped_tabs,
+            tabs_not_closed,
         })
     }
 
     /// Close a named managed tab (`all = false`) or every managed tab (`all = true`).
+    ///
+    /// Returns [`BrowserError::TabNotClosed`] if the browser did not confirm that a tab is gone.
+    /// Such a tab stays managed. With `all = true` the other tabs are still closed.
     pub async fn close_tab(
         &mut self,
         name: Option<&str>,
         all: bool,
     ) -> Result<Vec<String>, BrowserError> {
-        let mut closed = Vec::new();
         if all {
-            let existing = std::mem::take(&mut self.tabs);
-            for (tab_name, tab) in existing {
-                if let Some(client) = &self.client {
-                    #[expect(
-                        clippy::let_underscore_must_use,
-                        reason = "best-effort cleanup; the tab is already dropped from the session map"
-                    )]
-                    let _ = client.target_close_target(&tab.target_id).await;
-                }
-                closed.push(tab_name);
+            let (closed, not_closed) = self.close_all_tabs().await;
+            if not_closed.is_empty() {
+                return Ok(closed);
             }
-            return Ok(closed);
+            let reason = not_closed
+                .iter()
+                .map(|(tab_name, error)| format!("`{tab_name}`: {error}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(BrowserError::TabNotClosed {
+                tab_names: not_closed
+                    .into_iter()
+                    .map(|(tab_name, _)| tab_name)
+                    .collect(),
+                reason,
+            });
         }
 
         let tab_name = normalize_tab_name(name);
-        let tab = self
-            .tabs
-            .remove(&tab_name)
-            .ok_or_else(|| BrowserError::TabNotFound {
-                tab_name: tab_name.clone(),
-            })?;
-        if let Some(client) = &self.client {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "best-effort cleanup; the tab is already dropped from the session map"
-            )]
-            let _ = client.target_close_target(&tab.target_id).await;
+        if !self.tabs.contains_key(&tab_name) {
+            return Err(BrowserError::TabNotFound { tab_name });
         }
-        closed.push(tab_name);
-        Ok(closed)
+        match self.close_managed_tab(&tab_name).await {
+            Ok(()) => Ok(vec![tab_name]),
+            Err(error) => Err(BrowserError::TabNotClosed {
+                tab_names: vec![tab_name],
+                reason: error.to_string(),
+            }),
+        }
     }
 }
 
@@ -1414,6 +1614,7 @@ impl Tool for BrowserTool {
                             compact: input.compact.unwrap_or(false),
                             max_depth: input.max_depth,
                         },
+                        granted,
                     )
                     .await?;
                 let rendered = format!(
@@ -1447,7 +1648,12 @@ impl Tool for BrowserTool {
                     }
                 };
                 let res = sup
-                    .click(input.name.as_deref(), input.aria_ref.as_deref(), coords)
+                    .click(
+                        input.name.as_deref(),
+                        input.aria_ref.as_deref(),
+                        coords,
+                        granted,
+                    )
                     .await?;
                 Ok(ToolOutput {
                     content_blocks: vec![ContentBlock::Text {
@@ -1468,7 +1674,12 @@ impl Tool for BrowserTool {
                         SdkError::InvalidArgument("`type` requires a `text` string".to_owned())
                     })?;
                 let res = sup
-                    .type_text(input.name.as_deref(), input.aria_ref.as_deref(), text)
+                    .type_text(
+                        input.name.as_deref(),
+                        input.aria_ref.as_deref(),
+                        text,
+                        granted,
+                    )
                     .await?;
                 Ok(ToolOutput {
                     content_blocks: vec![ContentBlock::Text {
@@ -1491,7 +1702,9 @@ impl Tool for BrowserTool {
                     .ok_or_else(|| {
                         SdkError::InvalidArgument("`fill` requires `value` or `text`".to_owned())
                     })?;
-                let res = sup.fill(input.name.as_deref(), aria_ref, val).await?;
+                let res = sup
+                    .fill(input.name.as_deref(), aria_ref, val, granted)
+                    .await?;
                 Ok(ToolOutput {
                     content_blocks: vec![ContentBlock::Text {
                         text: format!("Filled `{aria_ref}` with {} chars", val.chars().count()),
@@ -1507,7 +1720,12 @@ impl Tool for BrowserTool {
                     SdkError::InvalidArgument("`press` requires a `key` string".to_owned())
                 })?;
                 let res = sup
-                    .press_key(input.name.as_deref(), input.aria_ref.as_deref(), key)
+                    .press_key(
+                        input.name.as_deref(),
+                        input.aria_ref.as_deref(),
+                        key,
+                        granted,
+                    )
                     .await?;
                 Ok(ToolOutput {
                     content_blocks: vec![ContentBlock::Text {
@@ -1544,7 +1762,7 @@ impl Tool for BrowserTool {
 
             BrowserActionKind::Screenshot => {
                 let shot = sup
-                    .capture_screenshot(input.name.as_deref(), input.format.as_deref())
+                    .capture_screenshot(input.name.as_deref(), input.format.as_deref(), granted)
                     .await?;
                 let text = format!(
                     "Captured coordinate-safe screenshot on `{}` ({}x{}, {}, {} bytes, sha256={})",
@@ -1590,12 +1808,16 @@ impl Tool for BrowserTool {
                     )
                 })?;
                 let outcome = sup.apply_mode_change(target_mode).await?;
-                let text = format!(
+                let mut text = format!(
                     "Browser mode: {} -> {} (dropped_tabs={})",
                     outcome.previous_mode.as_str(),
                     outcome.current_mode.as_str(),
                     outcome.dropped_tabs.len()
                 );
+                if !outcome.tabs_not_closed.is_empty() {
+                    text.push_str("\nThese tabs may still be open, use `close` to retry: ");
+                    text.push_str(&outcome.tabs_not_closed.join(", "));
+                }
                 Ok(ToolOutput {
                     content_blocks: vec![ContentBlock::Text { text }],
                     details_json: serde_json::to_value(&outcome).unwrap_or(Value::Null),
