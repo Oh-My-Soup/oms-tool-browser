@@ -1,6 +1,6 @@
 //! The `browser` and `browser_evaluate` tools.
 
-use std::sync::Arc;
+use std::{future::Future, sync::Arc};
 
 use async_trait::async_trait;
 use oms_contracts::{
@@ -8,7 +8,7 @@ use oms_contracts::{
     RedirectPolicy, ResourceHandleId, SchedulingClass, SpeculationClass, ToolDescriptor,
     ToolInvocation, ToolOutput,
 };
-use oms_sdk::{SdkError, Tool, ToolExecutionContext};
+use oms_sdk::{CancelSignal, SdkError, Tool, ToolExecutionContext};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
@@ -315,7 +315,7 @@ impl Tool for BrowserTool {
     async fn execute(
         &self,
         invocation: ToolInvocation,
-        ctx: ToolExecutionContext,
+        mut ctx: ToolExecutionContext,
     ) -> Result<ToolOutput, SdkError> {
         if ctx.cancel.is_cancelled() {
             return Err(SdkError::Cancelled(
@@ -337,9 +337,36 @@ impl Tool for BrowserTool {
             )
             .await?;
 
-        let mut sup = self.supervisor.lock().await;
-        let granted = &invocation.granted_capabilities;
+        until_cancelled(
+            &mut ctx.cancel,
+            self.run_action(&input, &invocation.granted_capabilities),
+        )
+        .await
+    }
+}
 
+/// Run a call until it ends or is cancelled. Typing a long text or a script that never ends would
+/// otherwise go on, and hold the browser, after the user gave up.
+async fn until_cancelled(
+    cancel: &mut CancelSignal,
+    call: impl Future<Output = Result<ToolOutput, SdkError>>,
+) -> Result<ToolOutput, SdkError> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(SdkError::Cancelled(
+            "browser call cancelled while it was running".to_owned(),
+        )),
+        result = call => result,
+    }
+}
+
+impl BrowserTool {
+    async fn run_action(
+        &self,
+        input: &BrowserToolInput,
+        granted: &[CapabilitySpec],
+    ) -> Result<ToolOutput, SdkError> {
+        let mut sup = self.supervisor.lock().await;
         match input.action {
             BrowserActionKind::Open => {
                 let summary = sup
@@ -702,7 +729,7 @@ impl Tool for BrowserEvaluateTool {
     async fn execute(
         &self,
         invocation: ToolInvocation,
-        ctx: ToolExecutionContext,
+        mut ctx: ToolExecutionContext,
     ) -> Result<ToolOutput, SdkError> {
         if ctx.cancel.is_cancelled() {
             return Err(SdkError::Cancelled(
@@ -717,24 +744,27 @@ impl Tool for BrowserEvaluateTool {
             .as_deref()
             .or(input.code.as_deref())
             .unwrap_or("");
-        let mut sup = self.supervisor.lock().await;
-        let res = sup
-            .evaluate_js(
-                input.name.as_deref(),
-                expr,
-                &invocation.granted_capabilities,
-            )
-            .await?;
-        Ok(ToolOutput {
-            content_blocks: vec![ContentBlock::Text {
-                text: format!(
-                    "Evaluated expression: {}",
-                    res.get("value").unwrap_or(&Value::Null)
-                ),
-            }],
-            details_json: res,
-            is_error: false,
-            artifacts: Vec::new(),
+        until_cancelled(&mut ctx.cancel, async {
+            let mut sup = self.supervisor.lock().await;
+            let res = sup
+                .evaluate_js(
+                    input.name.as_deref(),
+                    expr,
+                    &invocation.granted_capabilities,
+                )
+                .await?;
+            Ok(ToolOutput {
+                content_blocks: vec![ContentBlock::Text {
+                    text: format!(
+                        "Evaluated expression: {}",
+                        res.get("value").unwrap_or(&Value::Null)
+                    ),
+                }],
+                details_json: res,
+                is_error: false,
+                artifacts: Vec::new(),
+            })
         })
+        .await
     }
 }

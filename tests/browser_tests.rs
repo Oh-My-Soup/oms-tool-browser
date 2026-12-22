@@ -2038,6 +2038,60 @@ async fn a_dropped_client_closes_its_connection() {
 }
 
 #[tokio::test]
+async fn a_cancelled_call_ends_at_once_and_frees_the_browser() {
+    tokio::time::timeout(Duration::from_secs(20), cancel_running_calls())
+        .await
+        .expect("no call may wait for its timeout");
+}
+
+async fn cancel_running_calls() {
+    let browser = MockCdpServer::start().await;
+    let policy = BrowserSecurityPolicy::new().with_browser_eval(true);
+    let config = BrowserToolConfig::new(&browser.ws_url)
+        .with_policy(policy)
+        .with_command_timeout_ms(600_000);
+    let tool = BrowserTool::new(config);
+    let start = |args: Value, unanswered: &'static str| {
+        browser.state.lock().expect("mock state").unanswered = vec![unanswered];
+        let (cancel, signal) = CancelSignal::channel();
+        let mut ctx = make_ctx(1);
+        ctx.cancel = signal;
+        let tool = tool.clone();
+        let call = tokio::spawn(async move {
+            let invocation = make_invocation(1, BROWSER_TOOL_ID, args, Vec::new());
+            tool.execute(invocation, ctx).await
+        });
+        (cancel, call)
+    };
+    let received = async |method: &str| {
+        let count = || {
+            let state = browser.state.lock().expect("mock state");
+            state.command_count(method)
+        };
+        while count() == 0 {
+            tokio::task::yield_now().await;
+        }
+    };
+
+    // A tab that is not finished is closed again.
+    let (cancel, call) = start(json!({ "action": "open" }), "Page.enable");
+    received("Page.enable").await;
+    cancel.send_replace(true);
+    let error = call.await.expect("join").expect_err("cancelled");
+    assert!(matches!(error, SdkError::Cancelled(_)), "got {error:?}");
+    received("Target.closeTarget").await;
+
+    let (_cancel, call) = start(json!({ "action": "open" }), "none");
+    call.await.expect("join").expect("the browser is free");
+    let script = json!({ "action": "evaluate", "code": "new Promise(() => {})" });
+    let (cancel, call) = start(script, "Runtime.evaluate");
+    received("Runtime.evaluate").await;
+    cancel.send_replace(true);
+    let error = call.await.expect("join").expect_err("cancelled");
+    assert!(matches!(error, SdkError::Cancelled(_)), "got {error:?}");
+}
+
+#[tokio::test]
 async fn filling_a_field_replaces_all_of_its_text() {
     let browser = MockCdpServer::start().await;
     let (mut supervisor, _) = open_portal_tab(&browser).await;
