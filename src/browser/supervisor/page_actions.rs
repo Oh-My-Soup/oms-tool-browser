@@ -112,7 +112,11 @@ impl BrowserSupervisor {
                 "`{canonical_ref}` is not visible, so it cannot be clicked"
             ))
         })?;
-        let (x, y) = bounds.center();
+        // The center of an editor that is higher than the viewport can be outside of it.
+        let (x, y) = bounds
+            .visible_part(tab.viewport.width, tab.viewport.height)
+            .unwrap_or(bounds)
+            .center();
         validate_viewport_point(x, y, tab.viewport)?;
         Ok((target, x, y))
     }

@@ -106,6 +106,8 @@ struct MockCdpState {
     hang_up_after: Option<&'static str>,
     /// Elements have no box, as if the page did not show them.
     without_boxes: bool,
+    /// The box of every element, in place of the usual ones.
+    content_quad: Option<[f64; 8]>,
     /// Accept new TCP connections, but never answer the WebSocket handshake.
     ignore_new_connections: bool,
 }
@@ -394,6 +396,9 @@ impl MockCdpServer {
                                     })
                                 }
                                 "DOM.getBoxModel" if guard.without_boxes => json!({}),
+                                "DOM.getBoxModel" if guard.content_quad.is_some() => {
+                                    json!({ "model": { "content": guard.content_quad } })
+                                }
                                 "DOM.getBoxModel" => {
                                     let bid = params
                                         .get("backendNodeId")
@@ -2158,6 +2163,36 @@ async fn an_element_is_scrolled_to_and_never_guessed() {
         "got {error:?}"
     );
     assert_eq!(clicks(), before);
+}
+
+#[tokio::test]
+async fn an_element_higher_than_the_viewport_is_clicked_where_it_is_visible() {
+    let browser = MockCdpServer::start().await;
+    let (mut supervisor, _) = open_portal_tab(&browser).await;
+    supervisor
+        .snapshot_tab(None, AriaSnapshotOptions::default(), &[])
+        .await
+        .expect("snapshot");
+    let show_at = |top: f64, bottom: f64| {
+        let quad = [200.0, top, 440.0, top, 440.0, bottom, 200.0, bottom];
+        browser.state.lock().expect("mock state").content_quad = Some(quad);
+    };
+
+    show_at(100.0, 3000.0);
+    let clicked = supervisor
+        .click(None, Some("e2"), None, &[])
+        .await
+        .expect("a part of the editor is visible");
+    let height = f64::from(supervisor.config().default_viewport.height);
+    assert_eq!(clicked["x"], 320.0);
+    assert_eq!(clicked["y"], f64::midpoint(100.0, height));
+
+    show_at(-500.0, -100.0);
+    let error = supervisor.click(None, Some("e2"), None, &[]).await;
+    assert!(
+        matches!(error, Err(BrowserError::InvalidArgument(_))),
+        "got {error:?}"
+    );
 }
 
 #[tokio::test]

@@ -130,6 +130,19 @@ impl AriaElementBox {
     pub fn center(&self) -> (f64, f64) {
         (self.x + self.width * 0.5, self.y + self.height * 0.5)
     }
+
+    /// The part of the box inside a viewport of this size, `None` if no part of it is.
+    pub(crate) fn visible_part(&self, width: u32, height: u32) -> Option<Self> {
+        let (left, top) = (self.x.max(0.0), self.y.max(0.0));
+        let right = (self.x + self.width).min(f64::from(width));
+        let bottom = (self.y + self.height).min(f64::from(height));
+        (left < right && top < bottom).then_some(Self {
+            x: left,
+            y: top,
+            width: right - left,
+            height: bottom - top,
+        })
+    }
 }
 
 /// Single node returned by CDP `Accessibility.getFullAXTree`.
