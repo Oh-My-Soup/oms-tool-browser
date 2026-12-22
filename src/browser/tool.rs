@@ -1,6 +1,6 @@
 //! The `browser` and `browser_evaluate` tools.
 
-use std::{future::Future, sync::Arc};
+use std::{collections::BTreeMap, future::Future, sync::Arc};
 
 use async_trait::async_trait;
 use oms_contracts::{
@@ -14,13 +14,14 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 use crate::{
-    aria::AriaSnapshotOptions,
+    aria::{AriaRefTarget, AriaSnapshotOptions, CompiledAriaSnapshot, MAX_PAGE_TEXT_BYTES},
     browser::{
         config::{BrowserMode, BrowserToolConfig},
         supervisor::BrowserSupervisor,
         tab::normalize_tab_name,
         viewport::{
             BrowserViewport, COORDINATE_SAFE_VIEWPORT_HEIGHT, COORDINATE_SAFE_VIEWPORT_WIDTH,
+            MAX_VIEWPORT_SCALE,
         },
     },
     policy::{
@@ -207,6 +208,46 @@ fn origin_capability(origin: &NormalizedOrigin) -> Option<CapabilitySpec> {
     })
 }
 
+/// The handles of a snapshot in the order of the page, up to a limit. The tab knows all of them.
+fn reported_refs(snapshot: &CompiledAriaSnapshot) -> BTreeMap<&str, &AriaRefTarget> {
+    let mut remaining = MAX_PAGE_TEXT_BYTES;
+    (1..=snapshot.refs.len())
+        .filter_map(|number| snapshot.refs.get_key_value(&format!("e{number}")))
+        .take_while(|(_, target)| {
+            // The names of the fields take up about 150 bytes.
+            let size = target.name.len() + target.value.as_ref().map_or(0, String::len) + 150;
+            let fits = size <= remaining;
+            remaining = remaining.saturating_sub(size);
+            fits
+        })
+        .map(|(handle, target)| (handle.as_str(), target))
+        .collect()
+}
+
+/// Report the value of a script, up to a limit.
+fn evaluation_output(mut details: Value) -> ToolOutput {
+    let value = details.get("value").unwrap_or(&Value::Null).to_string();
+    let kept = value.floor_char_boundary(MAX_PAGE_TEXT_BYTES);
+    let mut text = format!(
+        "Evaluated expression: {}",
+        value.get(..kept).unwrap_or_default()
+    );
+    if kept < value.len() {
+        let missing = value.len() - kept;
+        text = format!("{text}\n[value cut: {missing} bytes left out]");
+        if let Some(details) = details.as_object_mut() {
+            details.insert("value".to_owned(), json!(value.get(..kept)));
+            details.insert("truncated".to_owned(), json!(true));
+        }
+    }
+    ToolOutput {
+        content_blocks: vec![ContentBlock::Text { text }],
+        details_json: details,
+        is_error: false,
+        artifacts: Vec::new(),
+    }
+}
+
 /// Calls on one tab run one after the other. A call that touches all tabs waits for all others.
 fn tab_footprint(tab: Option<&str>, all_tabs: bool) -> Option<ConflictFootprint> {
     let tabs = vec![ResourceHandleId::new("browser-tabs").ok()?];
@@ -250,7 +291,7 @@ impl Tool for BrowserTool {
                         "properties": {
                             "width": { "type": "integer", "minimum": 1, "maximum": COORDINATE_SAFE_VIEWPORT_WIDTH },
                             "height": { "type": "integer", "minimum": 1, "maximum": COORDINATE_SAFE_VIEWPORT_HEIGHT },
-                            "scale": { "type": "number" },
+                            "scale": { "type": "number", "exclusiveMinimum": 0, "maximum": MAX_VIEWPORT_SCALE },
                             "is_mobile": { "type": "boolean" }
                         },
                         "required": ["width", "height"]
@@ -430,7 +471,7 @@ impl BrowserTool {
                 let details = json!({
                     "aria_tree": snap.aria_tree,
                     "readable_summary": snap.readable_summary,
-                    "refs": snap.refs,
+                    "refs": reported_refs(&snap),
                     "node_count": snap.node_count,
                     "interactive_count": snap.interactive_count,
                 });
@@ -553,17 +594,7 @@ impl BrowserTool {
                 let res = sup
                     .evaluate_js(input.name.as_deref(), expr, granted)
                     .await?;
-                Ok(ToolOutput {
-                    content_blocks: vec![ContentBlock::Text {
-                        text: format!(
-                            "Evaluated expression: {}",
-                            res.get("value").unwrap_or(&Value::Null)
-                        ),
-                    }],
-                    details_json: res,
-                    is_error: false,
-                    artifacts: Vec::new(),
-                })
+                Ok(evaluation_output(res))
             }
 
             BrowserActionKind::Screenshot => {
@@ -753,17 +784,7 @@ impl Tool for BrowserEvaluateTool {
                     &invocation.granted_capabilities,
                 )
                 .await?;
-            Ok(ToolOutput {
-                content_blocks: vec![ContentBlock::Text {
-                    text: format!(
-                        "Evaluated expression: {}",
-                        res.get("value").unwrap_or(&Value::Null)
-                    ),
-                }],
-                details_json: res,
-                is_error: false,
-                artifacts: Vec::new(),
-            })
+            Ok(evaluation_output(res))
         })
         .await
     }

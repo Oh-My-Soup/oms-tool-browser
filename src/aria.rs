@@ -7,6 +7,14 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
+/// Most text of a page that one result carries, for each kind of text. The page decides how much it
+/// has, and all of a result goes to the model.
+pub(crate) const MAX_PAGE_TEXT_BYTES: usize = 128 * 1024;
+
+/// Deepest nesting of elements that a snapshot follows. A script can nest elements without end, and
+/// each level needs a call on the stack.
+const MAX_TREE_DEPTH: usize = 256;
+
 /// Interactive ARIA roles that receive deterministic `[ref=eN]` handles (parity with upstream `INTERACTIVE_ROLES`).
 pub const INTERACTIVE_ARIA_ROLES: &[&str] = &[
     "button",
@@ -289,9 +297,19 @@ struct BuilderCtx<'a> {
     next_ref_num: usize,
     refs: BTreeMap<String, AriaRefTarget>,
     node_count: usize,
+    /// Whether elements were left out because of [`MAX_TREE_DEPTH`].
+    is_too_deep: bool,
 }
 
-fn build_subtree<'a>(ctx: &mut BuilderCtx<'a>, node_id: &'a str) -> Vec<CompiledAriaNode> {
+fn build_subtree<'a>(
+    ctx: &mut BuilderCtx<'a>,
+    node_id: &'a str,
+    depth: usize,
+) -> Vec<CompiledAriaNode> {
+    if depth >= MAX_TREE_DEPTH {
+        ctx.is_too_deep = true;
+        return Vec::new();
+    }
     if !ctx.visited.insert(node_id) {
         return Vec::new();
     }
@@ -317,7 +335,7 @@ fn build_subtree<'a>(ctx: &mut BuilderCtx<'a>, node_id: &'a str) -> Vec<Compiled
     if raw.ignored {
         let mut promoted = Vec::new();
         for cid in child_ids {
-            promoted.extend(build_subtree(ctx, cid));
+            promoted.extend(build_subtree(ctx, cid, depth + 1));
         }
         return promoted;
     }
@@ -360,7 +378,7 @@ fn build_subtree<'a>(ctx: &mut BuilderCtx<'a>, node_id: &'a str) -> Vec<Compiled
     let mut children = Vec::new();
     // Avoid duplicating redundant `StaticText` child when a leaf button/link/heading already carries identical `name`.
     for cid in child_ids {
-        for child in build_subtree(ctx, cid) {
+        for child in build_subtree(ctx, cid, depth + 1) {
             let redundant_leaf_text = child.role == "text"
                 && child.children.is_empty()
                 && !name.is_empty()
@@ -414,11 +432,12 @@ pub fn compile_aria_snapshot(
         by_id.insert(node.node_id.as_str(), node);
     }
 
-    // Build ordered children map from `child_ids` first, then supplement from `parent_id`.
+    // Build ordered children map from `child_ids` first, then supplement from `parent_id`. A node
+    // that is in both lists is only built once.
     for node in raw_nodes {
         let entry = children_map.entry(node.node_id.as_str()).or_default();
         for cid in &node.child_ids {
-            if by_id.contains_key(cid.as_str()) && !entry.contains(&cid.as_str()) {
+            if by_id.contains_key(cid.as_str()) {
                 entry.push(cid.as_str());
                 has_parent.insert(cid.as_str());
             }
@@ -427,10 +446,10 @@ pub fn compile_aria_snapshot(
     for node in raw_nodes {
         if let Some(pid) = node.parent_id.as_deref() {
             if by_id.contains_key(pid) {
-                let entry = children_map.entry(pid).or_default();
-                if !entry.contains(&node.node_id.as_str()) {
-                    entry.push(node.node_id.as_str());
-                }
+                children_map
+                    .entry(pid)
+                    .or_default()
+                    .push(node.node_id.as_str());
                 has_parent.insert(node.node_id.as_str());
             }
         }
@@ -452,20 +471,24 @@ pub fn compile_aria_snapshot(
         next_ref_num: 1,
         refs: BTreeMap::new(),
         node_count: 0,
+        is_too_deep: false,
     };
 
     let mut roots = Vec::new();
     for rid in root_ids {
-        roots.extend(build_subtree(&mut ctx, rid));
+        roots.extend(build_subtree(&mut ctx, rid, 0));
     }
 
-    let mut lines = Vec::new();
+    let mut lines = BoundedLines::default();
     render_aria_lines(&roots, options, 0, &mut lines);
-    let aria_tree = if lines.is_empty() {
-        "- document \"(empty)\"".to_owned()
-    } else {
-        lines.join("\n")
-    };
+    let mut aria_tree = lines.finish(
+        "- document \"(empty)\"",
+        "use `interactive_only`, `compact` or `max_depth` for a shorter snapshot",
+    );
+    if ctx.is_too_deep {
+        aria_tree =
+            format!("{aria_tree}\n[elements nested deeper than {MAX_TREE_DEPTH} levels left out]");
+    }
 
     let readable_summary = build_readable_summary(&roots);
     let interactive_count = ctx.refs.len();
@@ -477,6 +500,43 @@ pub fn compile_aria_snapshot(
         node_count: ctx.node_count,
         interactive_count,
         roots,
+    }
+}
+
+/// Lines of text up to [`MAX_PAGE_TEXT_BYTES`].
+#[derive(Default)]
+struct BoundedLines {
+    text: String,
+    /// Lines that are missing. The first of them is there in part.
+    cut_lines: usize,
+}
+
+impl BoundedLines {
+    fn push(&mut self, line: &str) {
+        if self.cut_lines > 0 {
+            self.cut_lines += 1;
+            return;
+        }
+        if !self.text.is_empty() {
+            self.text.push('\n');
+        }
+        // A page can be one long line, so the last line is cut and not left out.
+        let remaining = MAX_PAGE_TEXT_BYTES.saturating_sub(self.text.len());
+        let kept = line.floor_char_boundary(remaining);
+        self.text.push_str(line.get(..kept).unwrap_or_default());
+        self.cut_lines = usize::from(kept < line.len());
+    }
+
+    /// The text, or `empty` if there was none, and a note if lines are missing.
+    fn finish(self, empty: &str, advice: &str) -> String {
+        match (self.text.is_empty(), self.cut_lines) {
+            (true, 0) => empty.to_owned(),
+            (_, 0) => self.text,
+            (_, cut) => format!(
+                "{}\n[text cut here, {cut} lines are missing or incomplete: {advice}]",
+                self.text
+            ),
+        }
     }
 }
 
@@ -501,7 +561,7 @@ fn render_aria_lines(
     nodes: &[CompiledAriaNode],
     options: AriaSnapshotOptions,
     depth: usize,
-    out: &mut Vec<String>,
+    out: &mut BoundedLines,
 ) {
     if let Some(max_d) = options.max_depth {
         if depth > max_d {
@@ -552,31 +612,31 @@ fn render_aria_lines(
             (Some(val), true) => {
                 line.push_str(": ");
                 line.push_str(&escape_aria_quoted(val));
-                out.push(line);
+                out.push(&line);
                 render_aria_lines(&node.children, options, depth + 1, out);
             }
             (Some(val), false) => {
                 line.push_str(": ");
                 line.push_str(&escape_aria_quoted(val));
-                out.push(line);
+                out.push(&line);
             }
             (None, true) => {
                 line.push(':');
-                out.push(line);
+                out.push(&line);
                 render_aria_lines(&node.children, options, depth + 1, out);
             }
             (None, false) => {
-                out.push(line);
+                out.push(&line);
             }
         }
     }
 }
 
-fn collect_summary_parts(node: &CompiledAriaNode, parts: &mut Vec<String>) {
+fn collect_summary_parts(node: &CompiledAriaNode, parts: &mut BoundedLines) {
     match node.role.as_str() {
         "document" => {
             if !node.name.is_empty() {
-                parts.push(format!("Title: {}", node.name));
+                parts.push(&format!("Title: {}", node.name));
             }
         }
         "heading" => {
@@ -588,12 +648,12 @@ fn collect_summary_parts(node: &CompiledAriaNode, parts: &mut Vec<String>) {
                     .and_then(|digits| digits.parse::<usize>().ok())
                     .unwrap_or(1)
                     .clamp(1, 6);
-                parts.push(format!("{} {}", "#".repeat(level), node.name));
+                parts.push(&format!("{} {}", "#".repeat(level), node.name));
             }
         }
         "text" | "paragraph" => {
             if !node.name.is_empty() {
-                parts.push(node.name.clone());
+                parts.push(&node.name);
             }
         }
         role if is_interactive_aria_role(role) => {
@@ -607,9 +667,9 @@ fn collect_summary_parts(node: &CompiledAriaNode, parts: &mut Vec<String>) {
                 format!("{role} {:?}", node.name)
             };
             if let Some(value) = &node.value {
-                parts.push(format!("{ref_tag}{label} = {value:?}"));
+                parts.push(&format!("{ref_tag}{label} = {value:?}"));
             } else {
-                parts.push(format!("{ref_tag}{label}"));
+                parts.push(&format!("{ref_tag}{label}"));
             }
         }
         _ => {}
@@ -621,15 +681,68 @@ fn collect_summary_parts(node: &CompiledAriaNode, parts: &mut Vec<String>) {
 }
 
 fn build_readable_summary(roots: &[CompiledAriaNode]) -> String {
-    let mut parts: Vec<String> = Vec::new();
+    let mut parts = BoundedLines::default();
 
     for root in roots {
         collect_summary_parts(root, &mut parts);
     }
 
-    if parts.is_empty() {
-        "(no readable text extracted)".to_owned()
-    } else {
-        parts.join("\n")
+    parts.finish("(no readable text extracted)", "the page has more text")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(id: usize, parent: Option<usize>, role: &str, name: &str) -> RawCdpAxNode {
+        let text = |value: &str| {
+            Some(RawCdpAxValue {
+                value_type: String::new(),
+                value: value.into(),
+            })
+        };
+        RawCdpAxNode {
+            node_id: id.to_string(),
+            parent_id: parent.map(|parent| parent.to_string()),
+            role: text(role),
+            name: text(name),
+            ..RawCdpAxNode::default()
+        }
+    }
+
+    #[test]
+    fn elements_that_a_script_nested_without_end_are_left_out() {
+        for ignored in [false, true] {
+            let mut nodes: Vec<_> = (0..100_000)
+                .map(|id: usize| RawCdpAxNode {
+                    ignored,
+                    ..node(id, id.checked_sub(1), "generic", "")
+                })
+                .collect();
+            nodes.push(node(100_000, Some(0), "button", "Save"));
+            let snapshot = compile_aria_snapshot(&nodes, AriaSnapshotOptions::default());
+            assert!(snapshot.node_count <= MAX_TREE_DEPTH + 1);
+            assert_eq!(snapshot.interactive_count, 1);
+            assert!(snapshot.aria_tree.contains("nested deeper than 256 levels"));
+        }
+    }
+
+    #[test]
+    fn a_page_with_too_much_text_is_cut_with_a_note() {
+        let mut nodes = vec![node(0, None, "document", "Long")];
+        nodes.extend((1..=20_000).map(|id| node(id, Some(0), "link", "€ entry")));
+        let long_list = compile_aria_snapshot(&nodes, AriaSnapshotOptions::default());
+        let one_line = compile_aria_snapshot(
+            &[node(0, None, "text", &"€".repeat(MAX_PAGE_TEXT_BYTES))],
+            AriaSnapshotOptions::default(),
+        );
+        for snapshot in [&long_list, &one_line] {
+            for text in [&snapshot.aria_tree, &snapshot.readable_summary] {
+                assert!(text.len() > MAX_PAGE_TEXT_BYTES / 2);
+                assert!(text.len() < MAX_PAGE_TEXT_BYTES + 200);
+                assert!(text.contains("[text cut here, "));
+            }
+        }
+        assert_eq!(long_list.refs.len(), 20_000);
     }
 }

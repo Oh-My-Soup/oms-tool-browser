@@ -10,6 +10,9 @@ pub const COORDINATE_SAFE_VIEWPORT_WIDTH: u32 = 1280;
 /// Coordinate-safe viewport height matching upstream `COORDINATE_SAFE_MAX_CAPTURE_HEIGHT = 896`.
 pub const COORDINATE_SAFE_VIEWPORT_HEIGHT: u32 = 896;
 
+/// Largest device scale factor. The size of a screenshot grows with its square.
+pub(super) const MAX_VIEWPORT_SCALE: f64 = 4.0;
+
 /// Viewport geometry configured on a managed browser tab.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct BrowserViewport {
@@ -70,7 +73,7 @@ impl BrowserViewport {
             width: safe_w,
             height: safe_h,
             scale: if self.scale.is_finite() && self.scale > 0.0 {
-                self.scale
+                self.scale.min(MAX_VIEWPORT_SCALE)
             } else {
                 1.0
             },
