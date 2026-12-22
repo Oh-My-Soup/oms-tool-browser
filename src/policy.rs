@@ -1,14 +1,18 @@
 //! Fail-closed SSRF defense, `NetworkConnect` origin authorization, mid-navigation
 //! redirect reauthorization (RFC-0001 v5 §4.3, `B5`), and `BrowserEval` capability gating.
 
-use crate::error::BrowserError;
+use std::{
+    collections::BTreeSet,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+};
+
 use oms_contracts::{
     ApprovalSeverity, CapabilitySpec, NetworkProtocol, RedirectPolicy, SchedulingClass,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use url::Url;
+
+use crate::error::BrowserError;
 
 /// Opaque resource handle required in `CapabilitySpec::ProcessSpawn` to unlock `evaluate`.
 pub const BROWSER_EVAL_CAPABILITY_HANDLE: &str = "browser-eval";
@@ -46,13 +50,13 @@ pub struct BrowserActionAuthority {
 /// and whether it requires explicit `BrowserEval` authorization.
 pub fn classify_browser_action(action: BrowserActionKind) -> BrowserActionAuthority {
     match action {
-        BrowserActionKind::Snapshot
-        | BrowserActionKind::Screenshot
-        | BrowserActionKind::Tabs => BrowserActionAuthority {
-            scheduling_class: SchedulingClass::Read,
-            approval_severity: ApprovalSeverity::Low,
-            requires_browser_eval: false,
-        },
+        BrowserActionKind::Snapshot | BrowserActionKind::Screenshot | BrowserActionKind::Tabs => {
+            BrowserActionAuthority {
+                scheduling_class: SchedulingClass::Read,
+                approval_severity: ApprovalSeverity::Low,
+                requires_browser_eval: false,
+            }
+        }
         BrowserActionKind::Open
         | BrowserActionKind::Navigate
         | BrowserActionKind::Click
@@ -480,8 +484,8 @@ pub fn validate_navigation_url_with_options(
 
     let scheme = parsed.scheme().to_ascii_lowercase();
     match scheme.as_str() {
-        "file" | "chrome" | "chrome-extension" | "chrome-untrusted" | "devtools"
-        | "javascript" | "vbscript" | "view-source" | "about" | "blob" | "ftp" | "ws" | "wss" => {
+        "file" | "chrome" | "chrome-extension" | "chrome-untrusted" | "devtools" | "javascript"
+        | "vbscript" | "view-source" | "about" | "blob" | "ftp" | "ws" | "wss" => {
             return Err(BrowserError::SchemeDenied {
                 scheme,
                 url: trimmed.to_owned(),

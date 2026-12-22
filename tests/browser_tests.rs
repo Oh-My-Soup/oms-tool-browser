@@ -3,33 +3,36 @@
 
 #![forbid(unsafe_code)]
 
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
 use async_trait::async_trait;
 use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
-use oms_confinement::{probe_confinement_support, spawn_confined, ConfinementPolicy};
+use oms_confinement::{ConfinementPolicy, probe_confinement_support, spawn_confined};
 use oms_contracts::{
     ApprovalSeverity, BranchId, CapabilitySpec, ConnectionEpoch, ContentBlock, ContractSlot,
     LogicalCallId, ModuleManifest, ModuleTransport, NetworkProtocol, RedirectPolicy,
     ResourceHandleId, SchedulingClass, SessionId, ToolInvocation, TrustClass, TurnId,
 };
 use oms_sdk::{
-    default_handshake_info, CancelSignal, HostCapProxy, HostFsListRequest, HostFsListResponse,
-    HostFsReadRequest, HostFsReadResponse, ProgressReporter, RpcToolClient, SdkError, Tool,
-    ToolExecutionContext,
+    CancelSignal, HostCapProxy, HostFsListRequest, HostFsListResponse, HostFsReadRequest,
+    HostFsReadResponse, ProgressReporter, RpcToolClient, SdkError, Tool, ToolExecutionContext,
+    default_handshake_info,
 };
 use oms_tool_browser::{
-    classify_browser_action, compile_aria_snapshot, module_manifest_toml, parse_aria_ref_selector,
-    AriaElementBox, AriaSnapshotOptions, BrowserActionKind, BrowserError,
-    BrowserSecurityPolicy, BrowserSupervisor, BrowserTool, BrowserToolConfig, RawCdpAxNode,
-    RawCdpAxValue, BROWSER_EVALUATE_TOOL_ID, BROWSER_EVAL_CAPABILITY_HANDLE,
-    BROWSER_NAV_CAPABILITY_HANDLE, BROWSER_TOOL_ID, COORDINATE_SAFE_VIEWPORT_HEIGHT,
-    COORDINATE_SAFE_VIEWPORT_WIDTH, MODULE_ID,
+    AriaElementBox, AriaSnapshotOptions, BROWSER_EVAL_CAPABILITY_HANDLE, BROWSER_EVALUATE_TOOL_ID,
+    BROWSER_NAV_CAPABILITY_HANDLE, BROWSER_TOOL_ID, BrowserActionKind, BrowserError,
+    BrowserSecurityPolicy, BrowserSupervisor, BrowserTool, BrowserToolConfig,
+    COORDINATE_SAFE_VIEWPORT_HEIGHT, COORDINATE_SAFE_VIEWPORT_WIDTH, MODULE_ID, RawCdpAxNode,
+    RawCdpAxValue, classify_browser_action, compile_aria_snapshot, module_manifest_toml,
+    parse_aria_ref_selector,
 };
 use oms_wire::{WireDeadlines, WireLimits};
-use serde_json::{json, Value};
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -72,7 +75,11 @@ fn make_invocation(
     }
 }
 
-fn nav_cap(origin: &str, protocol: NetworkProtocol, redirect_policy: RedirectPolicy) -> CapabilitySpec {
+fn nav_cap(
+    origin: &str,
+    protocol: NetworkProtocol,
+    redirect_policy: RedirectPolicy,
+) -> CapabilitySpec {
     CapabilitySpec::NetworkConnect {
         origin: origin.to_owned(),
         protocol,
@@ -143,9 +150,7 @@ impl MockCdpServer {
                     while let Some(Ok(msg)) = stream.next().await {
                         let txt = match msg {
                             Message::Text(t) => t.to_string(),
-                            Message::Binary(b) => {
-                                String::from_utf8(b.to_vec()).unwrap_or_default()
-                            }
+                            Message::Binary(b) => String::from_utf8(b.to_vec()).unwrap_or_default(),
                             Message::Close(_) => break,
                             _ => continue,
                         };
@@ -367,9 +372,10 @@ impl MockCdpServer {
                                 }
                                 "Page.captureScreenshot" => {
                                     // Deterministic PNG header bytes encoded as base64
-                                    let fake_png = b"\x89PNG\r\n\x1a\nmock-coordinate-safe-1280x896-frame";
-                                    let b64 = base64::engine::general_purpose::STANDARD
-                                        .encode(fake_png);
+                                    let fake_png =
+                                        b"\x89PNG\r\n\x1a\nmock-coordinate-safe-1280x896-frame";
+                                    let b64 =
+                                        base64::engine::general_purpose::STANDARD.encode(fake_png);
                                     json!({ "data": b64 })
                                 }
                                 _ => json!({}),
@@ -644,7 +650,12 @@ async fn full_cdp_lifecycle_open_navigate_snapshot_click_fill_press_screenshot_m
     // 7. Tabs + Mode switch (`headless` -> `visible` drops managed headless tabs matching upstream `applyBrowserModeChange`)
     let tabs_out = tool
         .execute(
-            make_invocation(8, BROWSER_TOOL_ID, json!({ "action": "tabs" }), caps.clone()),
+            make_invocation(
+                8,
+                BROWSER_TOOL_ID,
+                json!({ "action": "tabs" }),
+                caps.clone(),
+            ),
             make_ctx(8),
         )
         .await
@@ -808,7 +819,8 @@ async fn ungranted_origin_rejected_before_page_navigate() {
 }
 
 #[tokio::test]
-async fn cross_origin_frame_navigated_redirect_triggers_redirect_origin_denied_and_closes_target_b5() {
+async fn cross_origin_frame_navigated_redirect_triggers_redirect_origin_denied_and_closes_target_b5()
+ {
     let server = MockCdpServer::start_with_redirects(vec![
         (
             "https://trusted.example.com/start".to_owned(),
@@ -972,12 +984,7 @@ async fn evaluate_denied_without_browser_eval_and_allowed_when_explicitly_grante
         "got: {denied:?}"
     );
     assert!(
-        server
-            .state
-            .lock()
-            .unwrap()
-            .eval_expressions
-            .is_empty(),
+        server.state.lock().unwrap().eval_expressions.is_empty(),
         "Runtime.evaluate must NOT be sent when BrowserEval is missing"
     );
 
@@ -1108,8 +1115,16 @@ fn aria_snapshot_compiler_and_ref_selector_formats() {
         },
     );
     assert_eq!(compact_interactive.interactive_count, 1);
-    assert!(compact_interactive.aria_tree.contains("- link \"Read RFC\" [ref=e1]"));
-    assert!(!compact_interactive.aria_tree.contains("Pure static paragraph"));
+    assert!(
+        compact_interactive
+            .aria_tree
+            .contains("- link \"Read RFC\" [ref=e1]")
+    );
+    assert!(
+        !compact_interactive
+            .aria_tree
+            .contains("Pure static paragraph")
+    );
     assert!(!compact_interactive.aria_tree.contains("- generic"));
 }
 
@@ -1137,8 +1152,8 @@ async fn confined_protobuf_stdio_rpc_roundtrip_over_binary() {
 
     // Run inside full Linux Landlock + seccomp-BPF OS confinement when supported on this kernel!
     let mut confined_child = if probe_confinement_support().is_ok() {
-        let policy = ConfinementPolicy::new(&bin, "oms-tool-browser-rpc-test")
-            .with_allow_network(true);
+        let policy =
+            ConfinementPolicy::new(&bin, "oms-tool-browser-rpc-test").with_allow_network(true);
         Some(spawn_confined(&policy, args).expect("spawn confined oms-tool-browser"))
     } else {
         None
@@ -1282,7 +1297,10 @@ async fn confined_protobuf_stdio_rpc_roundtrip_over_binary() {
             .await
             .expect("confined child exits cleanly")
             .expect("wait confined");
-        assert!(status.success(), "expected clean confined exit, got {status}");
+        assert!(
+            status.success(),
+            "expected clean confined exit, got {status}"
+        );
     } else if let Some(mut p) = plain_child {
         let status = tokio::time::timeout(Duration::from_secs(5), p.wait())
             .await
@@ -1363,9 +1381,11 @@ fn c2_ssrf_blocks_ipv4_private_loopback_cgnat_reserved_and_all_ipv6_embeddings_a
         .expect("::1 allowed when allow_loopback=true")
         .with_allowed_origin("http://localhost:8080")
         .expect("localhost allowed when allow_loopback=true");
-    assert!(loopback_policy
-        .authorize_initial_navigation("http://[::1]:8080/test", &[])
-        .is_ok());
+    assert!(
+        loopback_policy
+            .authorize_initial_navigation("http://[::1]:8080/test", &[])
+            .is_ok()
+    );
     assert!(matches!(
         loopback_policy.authorize_initial_navigation("http://10.0.0.1/", &[]),
         Err(BrowserError::SsrfBlocked { .. })
@@ -1385,9 +1405,11 @@ fn c2_ssrf_blocks_ipv4_private_loopback_cgnat_reserved_and_all_ipv6_embeddings_a
         .with_allow_private_networks(true)
         .with_allowed_origin("http://10.0.0.5:8080")
         .expect("RFC1918 allowed when allow_private_networks=true");
-    assert!(priv_policy
-        .authorize_initial_navigation("http://10.0.0.5:8080/health", &[])
-        .is_ok());
+    assert!(
+        priv_policy
+            .authorize_initial_navigation("http://10.0.0.5:8080/health", &[])
+            .is_ok()
+    );
     assert!(matches!(
         priv_policy.authorize_initial_navigation("http://[fd00:ec2::254]/", &[]),
         Err(BrowserError::SsrfBlocked { .. })
@@ -1447,12 +1469,7 @@ fn h2_attenuated_non_empty_caps_never_fallback_and_http_to_data_redirect_denied(
 
     // Starting directly from an approved `data:` URL (`initial_origin == None`) still works.
     policy
-        .reauthorize_frame_navigated(
-            None,
-            &RedirectPolicy::DenyAll,
-            "data:text/plain,hello",
-            &[],
-        )
+        .reauthorize_frame_navigated(None, &RedirectPolicy::DenyAll, "data:text/plain,hello", &[])
         .expect("data: initial document remains allowed when allow_data_urls=true");
 }
 
@@ -1512,7 +1529,11 @@ async fn h2_cdp_broadcast_lagged_fails_closed_and_closes_target() {
                         if let Some(sid) = &session_id {
                             ev["sessionId"] = Value::String(sid.clone());
                         }
-                        if sink.send(Message::Text(ev.to_string().into())).await.is_err() {
+                        if sink
+                            .send(Message::Text(ev.to_string().into()))
+                            .await
+                            .is_err()
+                        {
                             return;
                         }
                     }
@@ -1524,7 +1545,11 @@ async fn h2_cdp_broadcast_lagged_fails_closed_and_closes_target() {
             if let Some(sid) = &session_id {
                 resp["sessionId"] = Value::String(sid.clone());
             }
-            if sink.send(Message::Text(resp.to_string().into())).await.is_err() {
+            if sink
+                .send(Message::Text(resp.to_string().into()))
+                .await
+                .is_err()
+            {
                 break;
             }
         }

@@ -20,7 +20,9 @@ pub enum BrowserError {
     OriginNotGranted { origin: String, url: String },
 
     /// Mid-navigation or redirect `Page.frameNavigated` hopped to an ungranted or SSRF origin (RFC-0001 B5).
-    #[error("[RedirectOriginDenied] navigation from `{from_origin}` redirected to unauthorized URL `{to_url}`: {reason}")]
+    #[error(
+        "[RedirectOriginDenied] navigation from `{from_origin}` redirected to unauthorized URL `{to_url}`: {reason}"
+    )]
     RedirectOriginDenied {
         from_origin: String,
         to_url: String,
@@ -32,7 +34,9 @@ pub enum BrowserError {
     EvalCapabilityDenied { reason: String },
 
     /// `[ref=eN]` handle is missing or invalidated by a subsequent navigation/snapshot.
-    #[error("[StaleAriaRef] ARIA element handle `{aria_ref}` not found in active snapshot; capture a fresh `snapshot` first")]
+    #[error(
+        "[StaleAriaRef] ARIA element handle `{aria_ref}` not found in active snapshot; capture a fresh `snapshot` first"
+    )]
     StaleAriaRef { aria_ref: String },
 
     /// Named browser tab does not exist in the current session.
@@ -41,10 +45,7 @@ pub enum BrowserError {
 
     /// CDP JSON-RPC server returned a protocol error payload.
     #[error("[CdpProtocol] CDP error (code={code:?}): {message}")]
-    CdpProtocol {
-        code: Option<i64>,
-        message: String,
-    },
+    CdpProtocol { code: Option<i64>, message: String },
 
     /// WebSocket or CDP transport error.
     #[error("[CdpTransport] {0}")]

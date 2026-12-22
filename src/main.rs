@@ -3,13 +3,10 @@
 
 #![forbid(unsafe_code)]
 
+use std::{env, process::ExitCode, time::Duration};
+
 use oms_contracts::ConnectionEpoch;
-use oms_tool_browser::{
-    serve_tool_stdio, BrowserMode, BrowserSecurityPolicy, BrowserToolConfig,
-};
-use std::env;
-use std::process::ExitCode;
-use std::time::Duration;
+use oms_tool_browser::{BrowserMode, BrowserSecurityPolicy, BrowserToolConfig, serve_tool_stdio};
 
 struct CliOptions {
     connection_epoch: ConnectionEpoch,

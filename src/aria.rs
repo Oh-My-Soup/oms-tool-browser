@@ -3,8 +3,9 @@
 //! readable text summary extractor (faithful to upstream `browser/snapshot-plus.ts`
 //! and `browser/aria/aria-snapshot.ts`).
 
-use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
+
+use serde::{Deserialize, Serialize};
 
 /// Interactive ARIA roles that receive deterministic `[ref=eN]` handles (parity with upstream `INTERACTIVE_ROLES`).
 pub const INTERACTIVE_ARIA_ROLES: &[&str] = &[
@@ -366,11 +367,7 @@ pub fn compile_aria_snapshot(
             return Vec::new();
         }
 
-        let child_ids = ctx
-            .children_map
-            .get(node_id)
-            .cloned()
-            .unwrap_or_default();
+        let child_ids = ctx.children_map.get(node_id).cloned().unwrap_or_default();
 
         // If `ignored == true`, promote non-ignored descendants transparently.
         if raw.ignored {
@@ -540,10 +537,7 @@ fn render_aria_lines(
             line.push_str(&format!(" [{attr}]"));
         }
 
-        let within_child_budget = options
-            .max_depth
-            .map(|max_d| depth < max_d)
-            .unwrap_or(true);
+        let within_child_budget = options.max_depth.map(|max_d| depth < max_d).unwrap_or(true);
         let has_rendered_children = within_child_budget
             && node
                 .children

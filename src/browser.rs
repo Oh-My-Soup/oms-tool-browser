@@ -3,16 +3,8 @@
 //! `1280x896` screenshots, `applyBrowserModeChange`, SSRF + `B5` redirect fencing, and
 //! `BrowserEval` capability gating (RFC-0001 v5 §4.2, §4.3, §4.4 Slot 3, §6.2, B5).
 
-use crate::aria::{
-    compile_aria_snapshot, parse_aria_ref_selector, AriaRefTarget, AriaSnapshotOptions,
-    CompiledAriaSnapshot,
-};
-use crate::cdp::{CdpClient, CdpTargetInfo, DispatchKeyEventParams, ViewportClip};
-use crate::error::BrowserError;
-use crate::policy::{
-    classify_browser_action, is_loopback_relay_url, BrowserActionKind, BrowserSecurityPolicy,
-    NormalizedOrigin, BROWSER_EVAL_CAPABILITY_HANDLE, BROWSER_NAV_CAPABILITY_HANDLE,
-};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
+
 use async_trait::async_trait;
 use base64::Engine as _;
 use oms_contracts::{
@@ -22,12 +14,22 @@ use oms_contracts::{
 };
 use oms_sdk::{SdkError, Tool, ToolExecutionContext};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
-use std::sync::Arc;
-use std::time::Duration;
 use tokio::sync::Mutex;
+
+use crate::{
+    aria::{
+        AriaRefTarget, AriaSnapshotOptions, CompiledAriaSnapshot, compile_aria_snapshot,
+        parse_aria_ref_selector,
+    },
+    cdp::{CdpClient, CdpTargetInfo, DispatchKeyEventParams, ViewportClip},
+    error::BrowserError,
+    policy::{
+        BROWSER_EVAL_CAPABILITY_HANDLE, BROWSER_NAV_CAPABILITY_HANDLE, BrowserActionKind,
+        BrowserSecurityPolicy, NormalizedOrigin, classify_browser_action, is_loopback_relay_url,
+    },
+};
 
 /// Canonical tool identifier advertised by [`BrowserTool`].
 pub const BROWSER_TOOL_ID: &str = "browser";
@@ -300,7 +302,10 @@ impl BrowserSupervisor {
         &self.config.policy
     }
 
-    async fn ensure_client(&mut self, override_ws_url: Option<&str>) -> Result<CdpClient, BrowserError> {
+    async fn ensure_client(
+        &mut self,
+        override_ws_url: Option<&str>,
+    ) -> Result<CdpClient, BrowserError> {
         let target_ws = match override_ws_url {
             Some(custom) if custom != self.config.cdp_ws_url => {
                 if !self.config.allow_loopback_relay_override || !is_loopback_relay_url(custom) {
@@ -346,7 +351,10 @@ impl BrowserSupervisor {
             .clamp_coordinate_safe();
 
         // Pre-authorize initial URL BEFORE opening any CDP target!
-        let pre_auth = match url.map(str::trim).filter(|u| !u.is_empty() && *u != "about:blank") {
+        let pre_auth = match url
+            .map(str::trim)
+            .filter(|u| !u.is_empty() && *u != "about:blank")
+        {
             Some(target_url) => {
                 let (orig, redir) = self
                     .config
@@ -461,12 +469,12 @@ impl BrowserSupervisor {
             .await
         {
             Ok(verified) => {
-                let tab = self
-                    .tabs
-                    .get_mut(&tab_name)
-                    .ok_or_else(|| BrowserError::TabNotFound {
-                        tab_name: tab_name.clone(),
-                    })?;
+                let tab =
+                    self.tabs
+                        .get_mut(&tab_name)
+                        .ok_or_else(|| BrowserError::TabNotFound {
+                            tab_name: tab_name.clone(),
+                        })?;
                 tab.url = verified.final_url;
                 tab.origin = verified
                     .final_origin
@@ -536,13 +544,11 @@ impl BrowserSupervisor {
                 .ok_or_else(|| BrowserError::TabNotFound {
                     tab_name: tab_name.to_owned(),
                 })?;
-            let entry = tab
-                .aria_refs
-                .get(&canonical_ref)
-                .cloned()
-                .ok_or_else(|| BrowserError::StaleAriaRef {
+            let entry = tab.aria_refs.get(&canonical_ref).cloned().ok_or_else(|| {
+                BrowserError::StaleAriaRef {
                     aria_ref: canonical_ref.clone(),
-                })?;
+                }
+            })?;
             (entry, tab.session_id.clone(), tab.viewport)
         };
 
@@ -559,7 +565,11 @@ impl BrowserSupervisor {
         let resolved_box = match target.bounds {
             Some(b) => Some(b),
             None => match target.backend_node_id {
-                Some(backend_id) => client.dom_get_box_model(session_id.as_deref(), backend_id).await?,
+                Some(backend_id) => {
+                    client
+                        .dom_get_box_model(session_id.as_deref(), backend_id)
+                        .await?
+                }
                 None => None,
             },
         };
@@ -590,10 +600,7 @@ impl BrowserSupervisor {
         match (aria_ref, coords) {
             (Some(r), _) => {
                 let (target, x, y) = self.resolve_ref_click_point(&tab_name, r).await?;
-                let session_id = self
-                    .tabs
-                    .get(&tab_name)
-                    .and_then(|t| t.session_id.clone());
+                let session_id = self.tabs.get(&tab_name).and_then(|t| t.session_id.clone());
                 let client = self.ensure_client(None).await?;
                 client
                     .dispatch_left_click(session_id.as_deref(), x, y)
@@ -610,9 +617,12 @@ impl BrowserSupervisor {
             }
             (None, Some((x, y))) => {
                 let (session_id, viewport) = {
-                    let tab = self.tabs.get(&tab_name).ok_or_else(|| BrowserError::TabNotFound {
-                        tab_name: tab_name.clone(),
-                    })?;
+                    let tab =
+                        self.tabs
+                            .get(&tab_name)
+                            .ok_or_else(|| BrowserError::TabNotFound {
+                                tab_name: tab_name.clone(),
+                            })?;
                     (tab.session_id.clone(), tab.viewport)
                 };
                 validate_viewport_point(x, y, viewport)?;
@@ -643,10 +653,7 @@ impl BrowserSupervisor {
         let tab_name = normalize_tab_name(name);
         let focused_ref = if let Some(r) = aria_ref {
             let (target, x, y) = self.resolve_ref_click_point(&tab_name, r).await?;
-            let session_id = self
-                .tabs
-                .get(&tab_name)
-                .and_then(|t| t.session_id.clone());
+            let session_id = self.tabs.get(&tab_name).and_then(|t| t.session_id.clone());
             let client = self.ensure_client(None).await?;
             client
                 .dispatch_left_click(session_id.as_deref(), x, y)
@@ -661,10 +668,7 @@ impl BrowserSupervisor {
             None
         };
 
-        let session_id = self
-            .tabs
-            .get(&tab_name)
-            .and_then(|t| t.session_id.clone());
+        let session_id = self.tabs.get(&tab_name).and_then(|t| t.session_id.clone());
         let client = self.ensure_client(None).await?;
         dispatch_text_keys(&client, session_id.as_deref(), text).await?;
 
@@ -684,10 +688,7 @@ impl BrowserSupervisor {
     ) -> Result<Value, BrowserError> {
         let tab_name = normalize_tab_name(name);
         let (target, x, y) = self.resolve_ref_click_point(&tab_name, aria_ref).await?;
-        let session_id = self
-            .tabs
-            .get(&tab_name)
-            .and_then(|t| t.session_id.clone());
+        let session_id = self.tabs.get(&tab_name).and_then(|t| t.session_id.clone());
         let client = self.ensure_client(None).await?;
 
         // Focus element via left click, clear existing text via Backspace key events, then type `value`.
@@ -695,7 +696,12 @@ impl BrowserSupervisor {
             .dispatch_left_click(session_id.as_deref(), x, y)
             .await?;
 
-        let clear_len = target.value.as_ref().map(|v| v.chars().count()).unwrap_or(1).max(1);
+        let clear_len = target
+            .value
+            .as_ref()
+            .map(|v| v.chars().count())
+            .unwrap_or(1)
+            .max(1);
         for _ in 0..clear_len {
             dispatch_named_key(&client, session_id.as_deref(), "Backspace").await?;
         }
@@ -729,10 +735,7 @@ impl BrowserSupervisor {
         let tab_name = normalize_tab_name(name);
         if let Some(r) = aria_ref {
             let (_, x, y) = self.resolve_ref_click_point(&tab_name, r).await?;
-            let session_id = self
-                .tabs
-                .get(&tab_name)
-                .and_then(|t| t.session_id.clone());
+            let session_id = self.tabs.get(&tab_name).and_then(|t| t.session_id.clone());
             let client = self.ensure_client(None).await?;
             client
                 .dispatch_left_click(session_id.as_deref(), x, y)
@@ -743,10 +746,7 @@ impl BrowserSupervisor {
             });
         }
 
-        let session_id = self
-            .tabs
-            .get(&tab_name)
-            .and_then(|t| t.session_id.clone());
+        let session_id = self.tabs.get(&tab_name).and_then(|t| t.session_id.clone());
         let client = self.ensure_client(None).await?;
         let canonical_key = dispatch_named_key(&client, session_id.as_deref(), key.trim()).await?;
 
@@ -890,7 +890,9 @@ impl BrowserSupervisor {
     }
 
     /// List managed session tabs and live CDP `Target.getTargets` entries when connected.
-    pub async fn list_tabs(&mut self) -> Result<(Vec<ManagedTabSummary>, Vec<CdpTargetInfo>), BrowserError> {
+    pub async fn list_tabs(
+        &mut self,
+    ) -> Result<(Vec<ManagedTabSummary>, Vec<CdpTargetInfo>), BrowserError> {
         let managed: Vec<ManagedTabSummary> = self.tabs.values().map(ManagedTab::summary).collect();
         let cdp_targets = if let Some(client) = &self.client {
             client.target_get_targets().await.unwrap_or_default()
@@ -1280,8 +1282,8 @@ impl Tool for BrowserTool {
             ));
         }
 
-        let input: BrowserToolInput =
-            serde_json::from_value(invocation.arguments_json.clone()).map_err(|e| {
+        let input: BrowserToolInput = serde_json::from_value(invocation.arguments_json.clone())
+            .map_err(|e| {
                 SdkError::InvalidArgument(format!("invalid browser tool arguments: {e}"))
             })?;
 
@@ -1322,8 +1324,7 @@ impl Tool for BrowserTool {
                 );
                 Ok(ToolOutput {
                     content_blocks: vec![ContentBlock::Text { text }],
-                    details_json: serde_json::to_value(&summary)
-                        .unwrap_or(Value::Null),
+                    details_json: serde_json::to_value(&summary).unwrap_or(Value::Null),
                     is_error: false,
                     artifacts: Vec::new(),
                 })
@@ -1622,8 +1623,8 @@ impl Tool for BrowserEvaluateTool {
             ));
         }
 
-        let input: BrowserEvaluateInput =
-            serde_json::from_value(invocation.arguments_json.clone()).map_err(|e| {
+        let input: BrowserEvaluateInput = serde_json::from_value(invocation.arguments_json.clone())
+            .map_err(|e| {
                 SdkError::InvalidArgument(format!("invalid browser_evaluate arguments: {e}"))
             })?;
 

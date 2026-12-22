@@ -7,19 +7,27 @@
 //! `Page.captureScreenshot`) and streams async CDP events (`Page.frameNavigated`,
 //! `Page.loadEventFired`) with real-time `B5` redirect origin re-verification.
 
-use crate::aria::{AriaElementBox, RawCdpAxNode};
-use crate::error::BrowserError;
-use crate::policy::{BrowserSecurityPolicy, NormalizedOrigin};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
 use futures_util::{SinkExt, StreamExt};
 use oms_contracts::{CapabilitySpec, RedirectPolicy};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
+
+use crate::{
+    aria::{AriaElementBox, RawCdpAxNode},
+    error::BrowserError,
+    policy::{BrowserSecurityPolicy, NormalizedOrigin},
+};
 
 /// Async CDP notification event emitted by the browser over WebSocket.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -150,18 +158,18 @@ impl std::fmt::Debug for CdpClient {
 impl CdpClient {
     /// Connect asynchronously to a CDP WebSocket endpoint (`ws://...` or `wss://...`).
     pub async fn connect(ws_url: &str, command_timeout: Duration) -> Result<Self, BrowserError> {
-        let (ws_stream, _) = tokio::time::timeout(
-            command_timeout,
-            tokio_tungstenite::connect_async(ws_url),
-        )
-        .await
-        .map_err(|_| BrowserError::Timeout {
-            operation: format!("CDP WebSocket connect `{ws_url}`"),
-            timeout_ms: u64::try_from(command_timeout.as_millis()).unwrap_or(u64::MAX),
-        })?
-        .map_err(|e| {
-            BrowserError::CdpTransport(format!("failed to connect CDP WebSocket `{ws_url}`: {e}"))
-        })?;
+        let (ws_stream, _) =
+            tokio::time::timeout(command_timeout, tokio_tungstenite::connect_async(ws_url))
+                .await
+                .map_err(|_| BrowserError::Timeout {
+                    operation: format!("CDP WebSocket connect `{ws_url}`"),
+                    timeout_ms: u64::try_from(command_timeout.as_millis()).unwrap_or(u64::MAX),
+                })?
+                .map_err(|e| {
+                    BrowserError::CdpTransport(format!(
+                        "failed to connect CDP WebSocket `{ws_url}`: {e}"
+                    ))
+                })?;
 
         let (mut ws_sink, mut ws_reader) = ws_stream.split();
         let (outbound_tx, mut outbound_rx) = mpsc::channel::<Message>(256);
@@ -334,7 +342,9 @@ impl CdpClient {
 
     /// `Target.getTargets` -> returns active `targetInfos`.
     pub async fn target_get_targets(&self) -> Result<Vec<CdpTargetInfo>, BrowserError> {
-        let res = self.send_command("Target.getTargets", json!({}), None).await?;
+        let res = self
+            .send_command("Target.getTargets", json!({}), None)
+            .await?;
         let arr = res
             .get("targetInfos")
             .cloned()
@@ -475,8 +485,7 @@ impl CdpClient {
                                 Ok(verified_origin) => {
                                     frame_navigations_verified += 1;
                                     final_url = nav_url.to_owned();
-                                    final_origin =
-                                        verified_origin.map(|o| o.as_str().to_owned());
+                                    final_origin = verified_origin.map(|o| o.as_str().to_owned());
                                 }
                                 Err(err) => {
                                     // RFC-0001 B5 fail-closed enforcement: stop loading and close target immediately!
@@ -677,9 +686,8 @@ impl CdpClient {
         session_id: Option<&str>,
         params: &DispatchKeyEventParams,
     ) -> Result<(), BrowserError> {
-        let val = serde_json::to_value(params).map_err(|e| {
-            BrowserError::InvalidArgument(format!("invalid key event params: {e}"))
-        })?;
+        let val = serde_json::to_value(params)
+            .map_err(|e| BrowserError::InvalidArgument(format!("invalid key event params: {e}")))?;
         let _ = self
             .send_command("Input.dispatchKeyEvent", val, session_id)
             .await?;

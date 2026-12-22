@@ -19,36 +19,34 @@ pub mod cdp;
 pub mod error;
 pub mod policy;
 
+use std::sync::Arc;
+
 pub use aria::{
-    compile_aria_snapshot, is_interactive_aria_role, parse_aria_ref_selector, AriaElementBox,
-    AriaRefTarget, AriaSnapshotOptions, CompiledAriaNode, CompiledAriaSnapshot, RawCdpAxNode,
-    RawCdpAxProperty, RawCdpAxValue, INTERACTIVE_ARIA_ROLES,
+    AriaElementBox, AriaRefTarget, AriaSnapshotOptions, CompiledAriaNode, CompiledAriaSnapshot,
+    INTERACTIVE_ARIA_ROLES, RawCdpAxNode, RawCdpAxProperty, RawCdpAxValue, compile_aria_snapshot,
+    is_interactive_aria_role, parse_aria_ref_selector,
 };
 pub use browser::{
-    BrowserEvaluateTool, BrowserMode, BrowserScreenshot, BrowserSupervisor, BrowserTool,
-    BrowserToolConfig, BrowserViewport, ManagedTabSummary, ModeChangeOutcome,
-    BROWSER_EVALUATE_TOOL_ID, BROWSER_TOOL_ID, COORDINATE_SAFE_VIEWPORT_HEIGHT,
-    COORDINATE_SAFE_VIEWPORT_WIDTH, DEFAULT_CDP_TIMEOUT_MS, DEFAULT_NAVIGATION_WAIT_MS,
-    DEFAULT_TAB_NAME,
+    BROWSER_EVALUATE_TOOL_ID, BROWSER_TOOL_ID, BrowserEvaluateTool, BrowserMode, BrowserScreenshot,
+    BrowserSupervisor, BrowserTool, BrowserToolConfig, BrowserViewport,
+    COORDINATE_SAFE_VIEWPORT_HEIGHT, COORDINATE_SAFE_VIEWPORT_WIDTH, DEFAULT_CDP_TIMEOUT_MS,
+    DEFAULT_NAVIGATION_WAIT_MS, DEFAULT_TAB_NAME, ManagedTabSummary, ModeChangeOutcome,
 };
 pub use cdp::{
     CdpClient, CdpEvalResult, CdpEvent, CdpRemoteObject, CdpTargetInfo, DispatchKeyEventParams,
     DispatchMouseEventParams, VerifiedNavigation, ViewportClip,
 };
 pub use error::BrowserError;
-pub use oms_sdk::Tool as ToolExecutor;
-pub use policy::{
-    classify_browser_action, is_loopback_relay_url, validate_navigation_url,
-    validate_navigation_url_with_options, BrowserActionAuthority, BrowserActionKind,
-    BrowserCapability, BrowserSecurityPolicy, NormalizedOrigin, BROWSER_EVAL_CAPABILITY_HANDLE,
-    BROWSER_NAV_CAPABILITY_HANDLE,
-};
-
 use oms_contracts::{ConnectionEpoch, ContractSlot, TrustClass};
-use oms_sdk::{default_handshake_info, RpcToolServer, SdkError};
-use oms_wire::proto::HandshakeInfo;
-use oms_wire::WireLimits;
-use std::sync::Arc;
+pub use oms_sdk::Tool as ToolExecutor;
+use oms_sdk::{RpcToolServer, SdkError, default_handshake_info};
+use oms_wire::{WireLimits, proto::HandshakeInfo};
+pub use policy::{
+    BROWSER_EVAL_CAPABILITY_HANDLE, BROWSER_NAV_CAPABILITY_HANDLE, BrowserActionAuthority,
+    BrowserActionKind, BrowserCapability, BrowserSecurityPolicy, NormalizedOrigin,
+    classify_browser_action, is_loopback_relay_url, validate_navigation_url,
+    validate_navigation_url_with_options,
+};
 use tokio::sync::Mutex;
 
 /// Canonical OMS module identifier advertised in `oms-module.toml` and RPC `Hello`.
