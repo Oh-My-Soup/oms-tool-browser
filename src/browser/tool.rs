@@ -474,6 +474,7 @@ impl BrowserTool {
                     "refs": reported_refs(&snap),
                     "node_count": snap.node_count,
                     "interactive_count": snap.interactive_count,
+                    "truncated": snap.is_truncated,
                 });
                 Ok(ToolOutput {
                     content_blocks: vec![ContentBlock::Text { text: rendered }],

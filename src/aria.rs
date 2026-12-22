@@ -15,6 +15,12 @@ pub(crate) const MAX_PAGE_TEXT_BYTES: usize = 128 * 1024;
 /// each level needs a call on the stack.
 const MAX_TREE_DEPTH: usize = 256;
 
+/// Most AX nodes compiled from one page. CDP input is untrusted and can be arbitrarily wide.
+const MAX_AX_NODES: usize = 10_000;
+
+/// Most interactive handles retained from one snapshot.
+const MAX_ARIA_REFS: usize = 4_096;
+
 /// Interactive ARIA roles that receive deterministic `[ref=eN]` handles (parity with upstream `INTERACTIVE_ROLES`).
 pub const INTERACTIVE_ARIA_ROLES: &[&str] = &[
     "button",
@@ -226,6 +232,8 @@ pub struct CompiledAriaSnapshot {
     pub interactive_count: usize,
     /// Structured root nodes.
     pub roots: Vec<CompiledAriaNode>,
+    /// Whether nodes, nesting, or interactive handles were omitted by a safety limit.
+    pub is_truncated: bool,
 }
 
 fn normalize_cdp_role(raw_role: &str) -> String {
@@ -312,6 +320,8 @@ struct BuilderCtx<'a> {
     node_count: usize,
     /// Whether elements were left out because of [`MAX_TREE_DEPTH`].
     is_too_deep: bool,
+    /// Whether interactive elements could not receive handles because the ref table is full.
+    refs_are_full: bool,
 }
 
 fn build_subtree<'a>(
@@ -368,7 +378,12 @@ fn build_subtree<'a>(
     let attributes = extract_node_attributes(raw);
 
     let is_interactive = is_interactive_aria_role(&role);
-    let aria_ref = if is_interactive {
+    let aria_ref = if !is_interactive {
+        None
+    } else if ctx.refs.len() >= MAX_ARIA_REFS {
+        ctx.refs_are_full = true;
+        None
+    } else {
         let handle = format!("e{}", ctx.next_ref_num);
         ctx.next_ref_num += 1;
         ctx.refs.insert(
@@ -384,8 +399,6 @@ fn build_subtree<'a>(
             },
         );
         Some(handle)
-    } else {
-        None
     };
 
     let mut children = Vec::new();
@@ -434,8 +447,13 @@ pub fn compile_aria_snapshot(
             node_count: 0,
             interactive_count: 0,
             roots: Vec::new(),
+            is_truncated: false,
         };
     }
+
+    let omitted_raw_nodes = raw_nodes.len().saturating_sub(MAX_AX_NODES);
+    let kept_nodes = raw_nodes.len().min(MAX_AX_NODES);
+    let raw_nodes = raw_nodes.get(..kept_nodes).unwrap_or(raw_nodes);
 
     let mut by_id: HashMap<&str, &RawCdpAxNode> = HashMap::with_capacity(raw_nodes.len());
     let mut children_map: HashMap<&str, Vec<&str>> = HashMap::with_capacity(raw_nodes.len());
@@ -445,26 +463,29 @@ pub fn compile_aria_snapshot(
         by_id.insert(node.node_id.as_str(), node);
     }
 
-    // Build ordered children map from `child_ids` first, then supplement from `parent_id`. A node
-    // that is in both lists is only built once.
+    // Build ordered children from `child_ids` first, then supplement from `parent_id`. Accept one
+    // parent per node so a hostile graph cannot amplify `N` nodes into `N²` stored edges.
     for node in raw_nodes {
-        let entry = children_map.entry(node.node_id.as_str()).or_default();
-        for cid in &node.child_ids {
-            if by_id.contains_key(cid.as_str()) {
-                entry.push(cid.as_str());
-                has_parent.insert(cid.as_str());
+        let parent_id = node.node_id.as_str();
+        for child_id in &node.child_ids {
+            let child_id = child_id.as_str();
+            if by_id.contains_key(child_id) && has_parent.insert(child_id) {
+                children_map.entry(parent_id).or_default().push(child_id);
             }
         }
     }
     for node in raw_nodes {
-        if let Some(pid) = node.parent_id.as_deref() {
-            if by_id.contains_key(pid) {
-                children_map
-                    .entry(pid)
-                    .or_default()
-                    .push(node.node_id.as_str());
-                has_parent.insert(node.node_id.as_str());
-            }
+        let node_id = node.node_id.as_str();
+        if has_parent.contains(node_id) {
+            continue;
+        }
+        if let Some(parent_id) = node
+            .parent_id
+            .as_deref()
+            .filter(|id| by_id.contains_key(*id))
+        {
+            children_map.entry(parent_id).or_default().push(node_id);
+            has_parent.insert(node_id);
         }
     }
 
@@ -485,6 +506,7 @@ pub fn compile_aria_snapshot(
         refs: BTreeMap::new(),
         node_count: 0,
         is_too_deep: false,
+        refs_are_full: false,
     };
 
     let mut roots = Vec::new();
@@ -502,6 +524,14 @@ pub fn compile_aria_snapshot(
         aria_tree =
             format!("{aria_tree}\n[elements nested deeper than {MAX_TREE_DEPTH} levels left out]");
     }
+    if omitted_raw_nodes > 0 {
+        aria_tree = format!(
+            "{aria_tree}\n[{omitted_raw_nodes} AX nodes left out after the {MAX_AX_NODES}-node safety limit]"
+        );
+    }
+    if ctx.refs_are_full {
+        aria_tree = format!("{aria_tree}\n[interactive handles after e{MAX_ARIA_REFS} left out]");
+    }
 
     let readable_summary = build_readable_summary(&roots);
     let interactive_count = ctx.refs.len();
@@ -513,6 +543,7 @@ pub fn compile_aria_snapshot(
         node_count: ctx.node_count,
         interactive_count,
         roots,
+        is_truncated: omitted_raw_nodes > 0 || ctx.is_too_deep || ctx.refs_are_full,
     }
 }
 
@@ -726,17 +757,24 @@ mod tests {
     #[test]
     fn elements_that_a_script_nested_without_end_are_left_out() {
         for ignored in [false, true] {
-            let mut nodes: Vec<_> = (0..100_000)
-                .map(|id: usize| RawCdpAxNode {
+            let mut nodes = vec![
+                RawCdpAxNode {
                     ignored,
-                    ..node(id, id.checked_sub(1), "generic", "")
-                })
-                .collect();
-            nodes.push(node(100_000, Some(0), "button", "Save"));
+                    ..node(0, None, "generic", "")
+                },
+                node(1, Some(0), "button", "Save"),
+            ];
+            nodes.extend((2..100_000).map(|id| RawCdpAxNode {
+                ignored,
+                ..node(id, Some(if id == 2 { 0 } else { id - 1 }), "generic", "")
+            }));
+
             let snapshot = compile_aria_snapshot(&nodes, AriaSnapshotOptions::default());
             assert!(snapshot.node_count <= MAX_TREE_DEPTH + 1);
             assert_eq!(snapshot.interactive_count, 1);
+            assert!(snapshot.is_truncated);
             assert!(snapshot.aria_tree.contains("nested deeper than 256 levels"));
+            assert!(snapshot.aria_tree.contains("node safety limit"));
         }
     }
 
@@ -752,10 +790,13 @@ mod tests {
         for snapshot in [&long_list, &one_line] {
             for text in [&snapshot.aria_tree, &snapshot.readable_summary] {
                 assert!(text.len() > MAX_PAGE_TEXT_BYTES / 2);
-                assert!(text.len() < MAX_PAGE_TEXT_BYTES + 200);
+                assert!(text.len() < MAX_PAGE_TEXT_BYTES + 300);
                 assert!(text.contains("[text cut here, "));
             }
         }
-        assert_eq!(long_list.refs.len(), 20_000);
+        assert_eq!(long_list.refs.len(), MAX_ARIA_REFS);
+        assert!(long_list.is_truncated);
+        assert!(long_list.aria_tree.contains("node safety limit"));
+        assert!(long_list.aria_tree.contains("handles after e4096 left out"));
     }
 }
