@@ -1,4 +1,4 @@
-//! `oms-tool-browser` — Pure-Rust Chrome DevTools Protocol (CDP) WebSocket + ARIA Snapshot +
+//! `oms-tool-browser` — Pure-Rust Chrome `DevTools` Protocol (CDP) WebSocket + ARIA Snapshot +
 //! Browser Relay store pack for OMS v2 (RFC-0001 v5 §4.2, §4.3, §4.4 Slot 3, §6.2, §7 Phase 3, B5).
 //!
 //! # Security Guarantees

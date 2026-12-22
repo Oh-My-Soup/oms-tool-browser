@@ -100,8 +100,8 @@ impl NormalizedOrigin {
     /// Parse and normalize an origin or URL into canonical `<scheme>://<host>[:<port>]` form.
     /// Does NOT perform SSRF filtering by itself; use [`validate_navigation_url`] for untrusted URLs.
     pub fn parse(raw: &str) -> Result<Self, BrowserError> {
-        let parsed = Url::parse(raw.trim()).map_err(|e| {
-            BrowserError::InvalidArgument(format!("invalid URL or origin `{raw}`: {e}"))
+        let parsed = Url::parse(raw.trim()).map_err(|error| {
+            BrowserError::InvalidArgument(format!("invalid URL or origin `{raw}`: {error}"))
         })?;
         Self::from_url(&parsed)
     }
@@ -119,8 +119,8 @@ impl NormalizedOrigin {
             _ => None,
         };
         let port = match (url.port(), default_port) {
-            (Some(p), _) => p,
-            (None, Some(dp)) => dp,
+            (Some(explicit), _) => explicit,
+            (None, Some(fallback)) => fallback,
             (None, None) => {
                 return Err(BrowserError::InvalidArgument(format!(
                     "URL `{url}` has no default or explicit port"
@@ -165,7 +165,7 @@ impl NormalizedOrigin {
 fn normalize_host_str(raw: &str) -> String {
     let stripped = raw
         .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
+        .and_then(|rest| rest.strip_suffix(']'))
         .unwrap_or(raw);
     stripped.trim_end_matches('.').to_ascii_lowercase()
 }
@@ -194,9 +194,9 @@ const BLOCKED_METADATA_HOSTS: &[&str] = &[
 ];
 
 fn ipv4_from_u16_pair(hi: u16, lo: u16) -> Ipv4Addr {
-    let [a, b] = hi.to_be_bytes();
-    let [c, d] = lo.to_be_bytes();
-    Ipv4Addr::new(a, b, c, d)
+    let [first, second] = hi.to_be_bytes();
+    let [third, fourth] = lo.to_be_bytes();
+    Ipv4Addr::new(first, second, third, fourth)
 }
 
 fn check_ipv4_ssrf(
@@ -472,14 +472,14 @@ pub fn validate_navigation_url_with_options(
     }
 
     // Reject control characters (NUL/CR/LF) before parsing.
-    if trimmed.chars().any(|c| c.is_control()) {
+    if trimmed.chars().any(char::is_control) {
         return Err(BrowserError::InvalidArgument(
             "navigation URL contains forbidden control characters".to_owned(),
         ));
     }
 
-    let parsed = Url::parse(trimmed).map_err(|e| {
-        BrowserError::InvalidArgument(format!("malformed navigation URL `{trimmed}`: {e}"))
+    let parsed = Url::parse(trimmed).map_err(|error| {
+        BrowserError::InvalidArgument(format!("malformed navigation URL `{trimmed}`: {error}"))
     })?;
 
     let scheme = parsed.scheme().to_ascii_lowercase();
@@ -524,28 +524,29 @@ pub fn validate_navigation_url_with_options(
     // Check IP literals (both `url::Host` parsed IPv4/IPv6 and standard `IpAddr` parsing).
     match parsed.host() {
         Some(url::Host::Ipv4(v4)) => {
-            check_ipv4_ssrf(v4, trimmed, allow_loopback, allow_private_networks)?
+            check_ipv4_ssrf(v4, trimmed, allow_loopback, allow_private_networks)?;
         }
         Some(url::Host::Ipv6(v6)) => {
-            check_ipv6_ssrf(v6, trimmed, allow_loopback, allow_private_networks)?
+            check_ipv6_ssrf(v6, trimmed, allow_loopback, allow_private_networks)?;
         }
         Some(url::Host::Domain(dom)) => {
             let norm_dom = normalize_host_str(dom);
             if let Ok(ip) = norm_dom.parse::<IpAddr>() {
                 match ip {
                     IpAddr::V4(v4) => {
-                        check_ipv4_ssrf(v4, trimmed, allow_loopback, allow_private_networks)?
+                        check_ipv4_ssrf(v4, trimmed, allow_loopback, allow_private_networks)?;
                     }
                     IpAddr::V6(v6) => {
-                        check_ipv6_ssrf(v6, trimmed, allow_loopback, allow_private_networks)?
+                        check_ipv6_ssrf(v6, trimmed, allow_loopback, allow_private_networks)?;
                     }
                 }
             }
             // Block octal/hex/decimal single-integer IPv4 encodings that url crate might leave as domain if malformed,
             // e.g. pure numeric domain label `2852039166` or `0x0`.
-            if norm_dom.chars().all(|c| c.is_ascii_digit())
-                || norm_dom.starts_with("0x")
-                    && norm_dom[2..].chars().all(|c| c.is_ascii_hexdigit())
+            if norm_dom.chars().all(|ch| ch.is_ascii_digit())
+                || norm_dom
+                    .strip_prefix("0x")
+                    .is_some_and(|hex| hex.chars().all(|ch| ch.is_ascii_hexdigit()))
             {
                 return Err(BrowserError::SsrfBlocked {
                     url: trimmed.to_owned(),
@@ -718,7 +719,9 @@ impl BrowserSecurityPolicy {
         };
 
         let grants = self.collect_origin_grants(granted_caps);
-        if let Some((_, redirect_policy)) = grants.iter().find(|(o, _)| *o == target_origin) {
+        if let Some((_, redirect_policy)) =
+            grants.iter().find(|(origin, _)| *origin == target_origin)
+        {
             return Ok((Some(target_origin), redirect_policy.clone()));
         }
 
@@ -742,8 +745,7 @@ impl BrowserSecurityPolicy {
         granted_caps: &[CapabilitySpec],
     ) -> Result<Option<NormalizedOrigin>, BrowserError> {
         let from_label = initial_origin
-            .map(NormalizedOrigin::as_str)
-            .unwrap_or("data:")
+            .map_or("data:", NormalizedOrigin::as_str)
             .to_owned();
 
         // Allow harmless empty `about:blank` only when no initial origin existed.
@@ -816,12 +818,10 @@ impl BrowserSecurityPolicy {
             }
             RedirectPolicy::AllowListedOrigins { origins } => {
                 let explicitly_listed = origins.iter().any(|allowed| {
-                    NormalizedOrigin::parse(allowed)
-                        .map(|o| o == navigated_origin)
-                        .unwrap_or(false)
+                    NormalizedOrigin::parse(allowed).is_ok_and(|origin| origin == navigated_origin)
                 });
                 let grants = self.collect_origin_grants(granted_caps);
-                let granted_in_caps = grants.iter().any(|(o, _)| *o == navigated_origin);
+                let granted_in_caps = grants.iter().any(|(origin, _)| *origin == navigated_origin);
 
                 if explicitly_listed && granted_in_caps {
                     Ok(Some(navigated_origin))
@@ -852,7 +852,7 @@ impl BrowserSecurityPolicy {
                 ..
             } => allowed_program_handles
                 .iter()
-                .any(|h| h.as_str() == BROWSER_EVAL_CAPABILITY_HANDLE),
+                .any(|handle| handle.as_str() == BROWSER_EVAL_CAPABILITY_HANDLE),
             CapabilitySpec::Delegate { delegatable, .. } => delegatable.iter().any(|inner| {
                 matches!(
                     inner,
@@ -861,7 +861,7 @@ impl BrowserSecurityPolicy {
                         ..
                     } if allowed_program_handles
                         .iter()
-                        .any(|h| h.as_str() == BROWSER_EVAL_CAPABILITY_HANDLE)
+                        .any(|handle| handle.as_str() == BROWSER_EVAL_CAPABILITY_HANDLE)
                 )
             }),
             _ => false,

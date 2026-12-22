@@ -1,4 +1,4 @@
-//! Real async Chrome DevTools Protocol (CDP) WebSocket client over `tokio-tungstenite`.
+//! Real async Chrome `DevTools` Protocol (CDP) WebSocket client over `tokio-tungstenite`.
 //!
 //! Multiplexes typed CDP JSON-RPC commands (`Target.createTarget`, `Target.getTargets`,
 //! `Target.closeTarget`, `Page.enable`, `Page.navigate`, `Emulation.setDeviceMetricsOverride`,
@@ -146,6 +146,10 @@ pub struct CdpClient {
     command_timeout: Duration,
 }
 
+#[expect(
+    clippy::missing_fields_in_debug,
+    reason = "Debug omits channels and in-flight request state on purpose"
+)]
 impl std::fmt::Debug for CdpClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CdpClient")
@@ -165,9 +169,9 @@ impl CdpClient {
                     operation: format!("CDP WebSocket connect `{ws_url}`"),
                     timeout_ms: u64::try_from(command_timeout.as_millis()).unwrap_or(u64::MAX),
                 })?
-                .map_err(|e| {
+                .map_err(|error| {
                     BrowserError::CdpTransport(format!(
-                        "failed to connect CDP WebSocket `{ws_url}`: {e}"
+                        "failed to connect CDP WebSocket `{ws_url}`: {error}"
                     ))
                 })?;
 
@@ -183,6 +187,10 @@ impl CdpClient {
                     break;
                 }
             }
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort close; the writer task is ending anyway"
+            )]
             let _ = ws_sink.close().await;
         });
 
@@ -202,6 +210,10 @@ impl CdpClient {
                         }
                     }
                     Ok(Message::Ping(payload)) => {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "best-effort pong; a full or closed writer queue is left to the reader and writer tasks"
+                        )]
                         let _ = pong_tx.try_send(Message::Pong(payload));
                     }
                     Ok(Message::Close(_)) | Err(_) => {
@@ -214,6 +226,10 @@ impl CdpClient {
             // Fail all in-flight RPC calls cleanly when the WebSocket closes.
             if let Ok(mut guard) = pending_reader.lock() {
                 for (_, waiter) in guard.drain() {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "the caller may have stopped waiting for this reply"
+                    )]
                     let _ = waiter.send(Err(BrowserError::CdpTransport(
                         "CDP WebSocket connection closed before response arrived".to_owned(),
                     )));
@@ -242,6 +258,10 @@ impl CdpClient {
     }
 
     /// Send a raw CDP JSON-RPC command with optional `sessionId` and await its `result` payload.
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "`payload` is the JSON object literal built in this function"
+    )]
     pub async fn send_command(
         &self,
         method: &str,
@@ -267,8 +287,10 @@ impl CdpClient {
             payload["sessionId"] = Value::String(sid.to_owned());
         }
 
-        let serialized = serde_json::to_string(&payload).map_err(|e| {
-            BrowserError::InvalidArgument(format!("failed serializing CDP command `{method}`: {e}"))
+        let serialized = serde_json::to_string(&payload).map_err(|error| {
+            BrowserError::InvalidArgument(format!(
+                "failed serializing CDP command `{method}`: {error}"
+            ))
         })?;
 
         if self
@@ -349,9 +371,9 @@ impl CdpClient {
             .get("targetInfos")
             .cloned()
             .unwrap_or_else(|| Value::Array(Vec::new()));
-        serde_json::from_value(arr).map_err(|e| BrowserError::CdpProtocol {
+        serde_json::from_value(arr).map_err(|error| BrowserError::CdpProtocol {
             code: None,
-            message: format!("malformed Target.getTargets payload: {e}"),
+            message: format!("malformed Target.getTargets payload: {error}"),
         })
     }
 
@@ -373,6 +395,10 @@ impl CdpClient {
 
     /// `Page.stopLoading` best-effort abort on the target session.
     pub async fn page_stop_loading(&self, session_id: Option<&str>) -> Result<(), BrowserError> {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort abort; the caller does not depend on it succeeding"
+        )]
         let _ = self
             .send_command("Page.stopLoading", json!({}), session_id)
             .await;
@@ -401,10 +427,9 @@ impl CdpClient {
             )
             .await
         {
-            Ok(_) => Ok(()),
             // Allow lightweight relay/mock servers that don't implement Emulation domain to continue.
-            Err(BrowserError::CdpProtocol { .. }) => Ok(()),
-            Err(e) => Err(e),
+            Ok(_) | Err(BrowserError::CdpProtocol { .. }) => Ok(()),
+            Err(error) => Err(error),
         }
     }
 
@@ -413,7 +438,10 @@ impl CdpClient {
     ///
     /// If any `Page.frameNavigated` event lands on an ungranted cross-origin URL or SSRF address,
     /// immediately aborts loading, closes `target_id` fail-closed, and returns `BrowserError::RedirectOriginDenied`!
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public signature; each argument is a separate navigation input"
+    )]
     pub async fn navigate_verified(
         &self,
         target_id: &str,
@@ -447,7 +475,7 @@ impl CdpClient {
             .map(str::to_owned);
 
         let mut final_url = url.to_owned();
-        let mut final_origin = initial_origin.map(|o| o.as_str().to_owned());
+        let mut final_origin = initial_origin.map(|origin| origin.as_str().to_owned());
         let mut load_event_fired = false;
         let mut frame_navigations_verified = 0usize;
 
@@ -485,11 +513,20 @@ impl CdpClient {
                                 Ok(verified_origin) => {
                                     frame_navigations_verified += 1;
                                     final_url = nav_url.to_owned();
-                                    final_origin = verified_origin.map(|o| o.as_str().to_owned());
+                                    final_origin =
+                                        verified_origin.map(|origin| origin.as_str().to_owned());
                                 }
                                 Err(err) => {
                                     // RFC-0001 B5 fail-closed enforcement: stop loading and close target immediately!
+                                    #[expect(
+                                        clippy::let_underscore_must_use,
+                                        reason = "best-effort abort; the fail-closed error is returned either way"
+                                    )]
                                     let _ = self.page_stop_loading(session_id).await;
+                                    #[expect(
+                                        clippy::let_underscore_must_use,
+                                        reason = "best-effort abort; the fail-closed error is returned either way"
+                                    )]
                                     let _ = self.target_close_target(target_id).await;
                                     return Err(err);
                                 }
@@ -502,12 +539,19 @@ impl CdpClient {
                 }
                 Ok(Err(broadcast::error::RecvError::Lagged(skipped))) => {
                     // Fail closed: dropped CDP events could conceal an unauthorized `Page.frameNavigated` redirect!
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort abort; the fail-closed error is returned either way"
+                    )]
                     let _ = self.page_stop_loading(session_id).await;
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort abort; the fail-closed error is returned either way"
+                    )]
                     let _ = self.target_close_target(target_id).await;
                     return Err(BrowserError::RedirectOriginDenied {
                         from_origin: initial_origin
-                            .map(NormalizedOrigin::as_str)
-                            .unwrap_or("data:")
+                            .map_or("data:", NormalizedOrigin::as_str)
                             .to_owned(),
                         to_url: final_url,
                         reason: format!(
@@ -515,8 +559,7 @@ impl CdpClient {
                         ),
                     });
                 }
-                Ok(Err(broadcast::error::RecvError::Closed)) => break,
-                Err(_) => break,
+                Ok(Err(broadcast::error::RecvError::Closed)) | Err(_) => break,
             }
         }
 
@@ -541,9 +584,9 @@ impl CdpClient {
             .get("nodes")
             .cloned()
             .unwrap_or_else(|| Value::Array(Vec::new()));
-        serde_json::from_value(nodes_val).map_err(|e| BrowserError::CdpProtocol {
+        serde_json::from_value(nodes_val).map_err(|error| BrowserError::CdpProtocol {
             code: None,
-            message: format!("malformed Accessibility.getFullAXTree payload: {e}"),
+            message: format!("malformed Accessibility.getFullAXTree payload: {error}"),
         })
     }
 
@@ -561,9 +604,9 @@ impl CdpClient {
             )
             .await?;
         let obj_val = res.get("object").cloned().unwrap_or(res);
-        serde_json::from_value(obj_val).map_err(|e| BrowserError::CdpProtocol {
+        serde_json::from_value(obj_val).map_err(|error| BrowserError::CdpProtocol {
             code: None,
-            message: format!("malformed DOM.resolveNode payload: {e}"),
+            message: format!("malformed DOM.resolveNode payload: {error}"),
         })
     }
 
@@ -581,40 +624,28 @@ impl CdpClient {
             )
             .await
         {
-            Ok(v) => v,
+            Ok(value) => value,
             Err(BrowserError::CdpProtocol { .. }) => return Ok(None),
-            Err(e) => return Err(e),
+            Err(error) => return Err(error),
         };
 
         let quad = res
             .pointer("/model/content")
             .or_else(|| res.pointer("/model/border"))
             .and_then(Value::as_array);
-        if let Some(pts) = quad {
-            if pts.len() >= 8 {
-                let xs = [
-                    pts[0].as_f64().unwrap_or(0.0),
-                    pts[2].as_f64().unwrap_or(0.0),
-                    pts[4].as_f64().unwrap_or(0.0),
-                    pts[6].as_f64().unwrap_or(0.0),
-                ];
-                let ys = [
-                    pts[1].as_f64().unwrap_or(0.0),
-                    pts[3].as_f64().unwrap_or(0.0),
-                    pts[5].as_f64().unwrap_or(0.0),
-                    pts[7].as_f64().unwrap_or(0.0),
-                ];
-                let min_x = xs.into_iter().fold(f64::INFINITY, f64::min);
-                let max_x = xs.into_iter().fold(f64::NEG_INFINITY, f64::max);
-                let min_y = ys.into_iter().fold(f64::INFINITY, f64::min);
-                let max_y = ys.into_iter().fold(f64::NEG_INFINITY, f64::max);
-                return Ok(Some(AriaElementBox {
-                    x: min_x,
-                    y: min_y,
-                    width: (max_x - min_x).max(1.0),
-                    height: (max_y - min_y).max(1.0),
-                }));
-            }
+        if let Some([x1, y1, x2, y2, x3, y3, x4, y4, ..]) = quad.map(Vec::as_slice) {
+            let xs = [x1, x2, x3, x4].map(|point| point.as_f64().unwrap_or(0.0));
+            let ys = [y1, y2, y3, y4].map(|point| point.as_f64().unwrap_or(0.0));
+            let min_x = xs.into_iter().fold(f64::INFINITY, f64::min);
+            let max_x = xs.into_iter().fold(f64::NEG_INFINITY, f64::max);
+            let min_y = ys.into_iter().fold(f64::INFINITY, f64::min);
+            let max_y = ys.into_iter().fold(f64::NEG_INFINITY, f64::max);
+            return Ok(Some(AriaElementBox {
+                x: min_x,
+                y: min_y,
+                width: (max_x - min_x).max(1.0),
+                height: (max_y - min_y).max(1.0),
+            }));
         }
         Ok(None)
     }
@@ -625,8 +656,8 @@ impl CdpClient {
         session_id: Option<&str>,
         params: &DispatchMouseEventParams,
     ) -> Result<(), BrowserError> {
-        let val = serde_json::to_value(params).map_err(|e| {
-            BrowserError::InvalidArgument(format!("invalid mouse event params: {e}"))
+        let val = serde_json::to_value(params).map_err(|error| {
+            BrowserError::InvalidArgument(format!("invalid mouse event params: {error}"))
         })?;
         let _ = self
             .send_command("Input.dispatchMouseEvent", val, session_id)
@@ -686,8 +717,9 @@ impl CdpClient {
         session_id: Option<&str>,
         params: &DispatchKeyEventParams,
     ) -> Result<(), BrowserError> {
-        let val = serde_json::to_value(params)
-            .map_err(|e| BrowserError::InvalidArgument(format!("invalid key event params: {e}")))?;
+        let val = serde_json::to_value(params).map_err(|error| {
+            BrowserError::InvalidArgument(format!("invalid key event params: {error}"))
+        })?;
         let _ = self
             .send_command("Input.dispatchKeyEvent", val, session_id)
             .await?;
@@ -728,9 +760,9 @@ impl CdpClient {
             .cloned()
             .map(serde_json::from_value)
             .transpose()
-            .map_err(|e| BrowserError::CdpProtocol {
+            .map_err(|error| BrowserError::CdpProtocol {
                 code: None,
-                message: format!("malformed Runtime.evaluate result: {e}"),
+                message: format!("malformed Runtime.evaluate result: {error}"),
             })?
             .unwrap_or(CdpRemoteObject {
                 object_type: "undefined".to_owned(),
@@ -748,6 +780,10 @@ impl CdpClient {
     }
 
     /// `Page.captureScreenshot` -> returns base64-encoded image string.
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "`params` is the JSON object literal built in this function"
+    )]
     pub async fn page_capture_screenshot(
         &self,
         session_id: Option<&str>,
@@ -758,13 +794,13 @@ impl CdpClient {
             "format": format,
             "captureBeyondViewport": false,
         });
-        if let Some(c) = clip {
+        if let Some(clip) = clip {
             params["clip"] = json!({
-                "x": c.x,
-                "y": c.y,
-                "width": c.width,
-                "height": c.height,
-                "scale": c.scale,
+                "x": clip.x,
+                "y": clip.y,
+                "width": clip.width,
+                "height": clip.height,
+                "scale": clip.scale,
             });
         }
 
@@ -800,9 +836,17 @@ fn handle_incoming_json(
                     .and_then(Value::as_str)
                     .unwrap_or("unknown CDP error")
                     .to_owned();
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "the caller may have timed out and dropped the receiver"
+                )]
                 let _ = tx.send(Err(BrowserError::CdpProtocol { code, message }));
             } else {
                 let result = val.get("result").cloned().unwrap_or(Value::Null);
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "the caller may have timed out and dropped the receiver"
+                )]
                 let _ = tx.send(Ok(result));
             }
         }
@@ -815,6 +859,10 @@ fn handle_incoming_json(
             .get("sessionId")
             .and_then(Value::as_str)
             .map(str::to_owned);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "sending fails only when nobody is subscribed to events"
+        )]
         let _ = events_tx.send(CdpEvent {
             method: method.to_owned(),
             params,

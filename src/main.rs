@@ -2,6 +2,7 @@
 //! (RFC-0001 v5 §4.2, §4.3, §4.4 Slot 3, §7 Phase 3, B5).
 
 #![forbid(unsafe_code)]
+#![expect(clippy::print_stderr, reason = "command line output")]
 
 use std::{env, process::ExitCode, time::Duration};
 
@@ -20,7 +21,7 @@ struct CliOptions {
 fn parse_epoch(raw: &str) -> Result<ConnectionEpoch, String> {
     let val: u64 = raw
         .parse()
-        .map_err(|e| format!("invalid --connection-epoch `{raw}`: {e}"))?;
+        .map_err(|error| format!("invalid --connection-epoch `{raw}`: {error}"))?;
     if val == 0 {
         return Err("--connection-epoch must be >= 1".to_owned());
     }
@@ -73,12 +74,12 @@ where
                 .ok_or_else(|| "missing value for --timeout-ms".to_owned())?;
             timeout_ms = Some(
                 val.parse::<u64>()
-                    .map_err(|e| format!("invalid --timeout-ms `{val}`: {e}"))?,
+                    .map_err(|error| format!("invalid --timeout-ms `{val}`: {error}"))?,
             );
         } else if let Some(val) = arg.strip_prefix("--timeout-ms=") {
             timeout_ms = Some(
                 val.parse::<u64>()
-                    .map_err(|e| format!("invalid --timeout-ms `{val}`: {e}"))?,
+                    .map_err(|error| format!("invalid --timeout-ms `{val}`: {error}"))?,
             );
         } else {
             return Err(format!("unknown argument `{arg}`"));
@@ -97,7 +98,7 @@ where
 
 fn main() -> ExitCode {
     let opts = match parse_cli_args(env::args()) {
-        Ok(o) => o,
+        Ok(options) => options,
         Err(msg) => {
             eprintln!("oms-tool-browser: {msg}");
             return ExitCode::from(2);
@@ -153,7 +154,7 @@ mod tests {
     use super::*;
 
     fn args(raw: &[&str]) -> Vec<String> {
-        raw.iter().map(|s| (*s).to_owned()).collect()
+        raw.iter().map(|value| (*value).to_owned()).collect()
     }
 
     #[test]

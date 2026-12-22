@@ -149,8 +149,10 @@ impl MockCdpServer {
 
                     while let Some(Ok(msg)) = stream.next().await {
                         let txt = match msg {
-                            Message::Text(t) => t.to_string(),
-                            Message::Binary(b) => String::from_utf8(b.to_vec()).unwrap_or_default(),
+                            Message::Text(text) => text.to_string(),
+                            Message::Binary(bytes) => {
+                                String::from_utf8(bytes.to_vec()).unwrap_or_default()
+                            }
                             Message::Close(_) => break,
                             _ => continue,
                         };
@@ -178,12 +180,12 @@ impl MockCdpServer {
                                 "Target.createTarget" => {
                                     let tid = format!("target-{local_seq}");
                                     local_seq += 1;
-                                    let u = params
+                                    let url = params
                                         .get("url")
                                         .and_then(Value::as_str)
                                         .unwrap_or("about:blank")
                                         .to_owned();
-                                    guard.open_targets.push((tid.clone(), u));
+                                    guard.open_targets.push((tid.clone(), url));
                                     json!({ "targetId": tid })
                                 }
                                 "Target.attachToTarget" => {
@@ -197,12 +199,12 @@ impl MockCdpServer {
                                     let infos: Vec<Value> = guard
                                         .open_targets
                                         .iter()
-                                        .map(|(tid, u)| {
+                                        .map(|(tid, url)| {
                                             json!({
                                                 "targetId": tid,
                                                 "type": "page",
                                                 "title": "Mock Page",
-                                                "url": u,
+                                                "url": url,
                                                 "attached": true,
                                             })
                                         })
@@ -219,11 +221,8 @@ impl MockCdpServer {
                                     guard.closed_targets.push(tid);
                                     json!({ "success": true })
                                 }
-                                "Page.enable"
-                                | "Page.stopLoading"
-                                | "Emulation.setDeviceMetricsOverride" => json!({}),
                                 "Page.navigate" => {
-                                    let u = params
+                                    let url = params
                                         .get("url")
                                         .and_then(Value::as_str)
                                         .unwrap_or("")
@@ -231,9 +230,11 @@ impl MockCdpServer {
                                     let hops = guard
                                         .redirect_chain_for_url
                                         .iter()
-                                        .find(|(trigger, _)| trigger == &u)
-                                        .map(|(_, chain)| chain.clone())
-                                        .unwrap_or_else(|| vec![u.clone()]);
+                                        .find(|(trigger, _)| trigger == &url)
+                                        .map_or_else(
+                                            || vec![url.clone()],
+                                            |(_, chain)| chain.clone(),
+                                        );
 
                                     for hop_url in hops {
                                         let mut ev = json!({
@@ -723,7 +724,7 @@ async fn full_cdp_lifecycle_open_navigate_snapshot_click_fill_press_screenshot_m
 
     let guard = server.state.lock().expect("mock state");
     assert!(guard.mouse_events.len() >= 6);
-    assert!(!guard.key_events.is_empty());
+    assert_ne!(guard.key_events, [] as [Value; 0]);
 }
 
 #[tokio::test]
@@ -781,7 +782,7 @@ async fn ssrf_cloud_metadata_and_forbidden_schemes_rejected_fail_closed_before_p
     let nav_count = guard
         .commands
         .iter()
-        .filter(|(m, _)| m == "Page.navigate")
+        .filter(|(method, _)| method == "Page.navigate")
         .count();
     assert_eq!(
         nav_count, 0,
@@ -813,7 +814,7 @@ async fn ungranted_origin_rejected_before_page_navigate() {
     let nav_count = guard
         .commands
         .iter()
-        .filter(|(m, _)| m == "Page.navigate")
+        .filter(|(method, _)| method == "Page.navigate")
         .count();
     assert_eq!(nav_count, 0);
 }
@@ -1174,10 +1175,10 @@ async fn confined_protobuf_stdio_rpc_roundtrip_over_binary() {
         None
     };
 
-    let client = if let Some(c) = &mut confined_child {
+    let client = if let Some(child) = &mut confined_child {
         RpcToolClient::connect(
-            c.take_stdout().expect("stdout"),
-            c.take_stdin().expect("stdin"),
+            child.take_stdout().expect("stdout"),
+            child.take_stdin().expect("stdin"),
             ConnectionEpoch::new(7),
             host_info,
             Arc::new(NoopHostProxy),
@@ -1205,7 +1206,7 @@ async fn confined_protobuf_stdio_rpc_roundtrip_over_binary() {
     assert_eq!(tools.len(), 2);
     let eval_desc = tools
         .iter()
-        .find(|d| d.tool_id == BROWSER_EVALUATE_TOOL_ID)
+        .find(|descriptor| descriptor.tool_id == BROWSER_EVALUATE_TOOL_ID)
         .expect("browser_evaluate tool advertised");
     assert_eq!(eval_desc.scheduling_class, SchedulingClass::Exec);
     assert_eq!(eval_desc.approval_severity, ApprovalSeverity::High);
@@ -1292,8 +1293,8 @@ async fn confined_protobuf_stdio_rpc_roundtrip_over_binary() {
     client.shutdown();
     drop(client);
 
-    if let Some(mut c) = confined_child {
-        let status = tokio::time::timeout(Duration::from_secs(5), c.wait())
+    if let Some(mut child) = confined_child {
+        let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
             .await
             .expect("confined child exits cleanly")
             .expect("wait confined");
@@ -1301,8 +1302,8 @@ async fn confined_protobuf_stdio_rpc_roundtrip_over_binary() {
             status.success(),
             "expected clean confined exit, got {status}"
         );
-    } else if let Some(mut p) = plain_child {
-        let status = tokio::time::timeout(Duration::from_secs(5), p.wait())
+    } else if let Some(mut child) = plain_child {
+        let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
             .await
             .expect("child exits cleanly")
             .expect("wait child");
@@ -1495,7 +1496,7 @@ async fn h2_cdp_broadcast_lagged_fails_closed_and_closes_target() {
         let (mut sink, mut stream) = ws.split();
         while let Some(Ok(msg)) = stream.next().await {
             let txt = match msg {
-                Message::Text(t) => t.to_string(),
+                Message::Text(text) => text.to_string(),
                 Message::Close(_) => break,
                 _ => continue,
             };

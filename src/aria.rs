@@ -41,7 +41,7 @@ pub fn parse_aria_ref_selector(selector: &str) -> Option<String> {
     let trimmed = selector.trim();
     let candidate = if let Some(inner) = trimmed
         .strip_prefix("[ref=")
-        .and_then(|s| s.strip_suffix(']'))
+        .and_then(|rest| rest.strip_suffix(']'))
     {
         inner.trim()
     } else if let Some(rest) = trimmed.strip_prefix("aria-ref=") {
@@ -57,7 +57,7 @@ pub fn parse_aria_ref_selector(selector: &str) -> Option<String> {
     };
 
     let digits = candidate.strip_prefix('e')?;
-    if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
+    if !digits.is_empty() && digits.chars().all(|ch| ch.is_ascii_digit()) {
         Some(format!("e{digits}"))
     } else {
         None
@@ -76,26 +76,26 @@ pub struct RawCdpAxValue {
 impl RawCdpAxValue {
     pub fn as_str(&self) -> Option<String> {
         match &self.value {
-            serde_json::Value::String(s) => Some(s.clone()),
-            serde_json::Value::Number(n) => Some(n.to_string()),
-            serde_json::Value::Bool(b) => Some(b.to_string()),
+            serde_json::Value::String(text) => Some(text.clone()),
+            serde_json::Value::Number(number) => Some(number.to_string()),
+            serde_json::Value::Bool(flag) => Some(flag.to_string()),
             _ => None,
         }
     }
 
     pub fn as_bool(&self) -> Option<bool> {
         match &self.value {
-            serde_json::Value::Bool(b) => Some(*b),
-            serde_json::Value::String(s) if s == "true" => Some(true),
-            serde_json::Value::String(s) if s == "false" => Some(false),
+            serde_json::Value::Bool(flag) => Some(*flag),
+            serde_json::Value::String(text) if text == "true" => Some(true),
+            serde_json::Value::String(text) if text == "false" => Some(false),
             _ => None,
         }
     }
 
     pub fn as_u64(&self) -> Option<u64> {
         match &self.value {
-            serde_json::Value::Number(n) => n.as_u64(),
-            serde_json::Value::String(s) => s.parse::<u64>().ok(),
+            serde_json::Value::Number(number) => number.as_u64(),
+            serde_json::Value::String(text) => text.parse::<u64>().ok(),
             _ => None,
         }
     }
@@ -231,10 +231,10 @@ fn extract_node_attributes(raw: &RawCdpAxNode) -> Vec<String> {
                 }
             }
             "checked" => {
-                if let Some(s) = prop.value.as_str() {
-                    if s == "true" {
+                if let Some(state) = prop.value.as_str() {
+                    if state == "true" {
                         attrs.push("checked".to_owned());
-                    } else if s == "mixed" {
+                    } else if state == "mixed" {
                         attrs.push("checked=mixed".to_owned());
                     }
                 }
@@ -250,8 +250,8 @@ fn extract_node_attributes(raw: &RawCdpAxNode) -> Vec<String> {
                 }
             }
             "expanded" => {
-                if let Some(b) = prop.value.as_bool() {
-                    attrs.push(format!("expanded={b}"));
+                if let Some(expanded) = prop.value.as_bool() {
+                    attrs.push(format!("expanded={expanded}"));
                 }
             }
             "selected" => {
@@ -270,9 +270,9 @@ fn extract_node_attributes(raw: &RawCdpAxNode) -> Vec<String> {
                 }
             }
             "url" => {
-                if let Some(u) = prop.value.as_str() {
-                    if !u.is_empty() {
-                        attrs.push(format!("url={u:?}"));
+                if let Some(url) = prop.value.as_str() {
+                    if !url.is_empty() {
+                        attrs.push(format!("url={url:?}"));
                     }
                 }
             }
@@ -280,6 +280,113 @@ fn extract_node_attributes(raw: &RawCdpAxNode) -> Vec<String> {
         }
     }
     attrs
+}
+
+struct BuilderCtx<'a> {
+    by_id: &'a HashMap<&'a str, &'a RawCdpAxNode>,
+    children_map: &'a HashMap<&'a str, Vec<&'a str>>,
+    visited: HashSet<&'a str>,
+    next_ref_num: usize,
+    refs: BTreeMap<String, AriaRefTarget>,
+    node_count: usize,
+}
+
+fn build_subtree<'a>(ctx: &mut BuilderCtx<'a>, node_id: &'a str) -> Vec<CompiledAriaNode> {
+    if !ctx.visited.insert(node_id) {
+        return Vec::new();
+    }
+    let Some(raw) = ctx.by_id.get(node_id).copied() else {
+        return Vec::new();
+    };
+
+    let raw_role = raw
+        .role
+        .as_ref()
+        .and_then(RawCdpAxValue::as_str)
+        .unwrap_or_else(|| "generic".to_owned());
+    let role = normalize_cdp_role(&raw_role);
+
+    // Skip Chromium's internal InlineTextBox fragments (already represented by parent StaticText).
+    if role == "inlinetextbox" {
+        return Vec::new();
+    }
+
+    let child_ids = ctx.children_map.get(node_id).cloned().unwrap_or_default();
+
+    // If `ignored == true`, promote non-ignored descendants transparently.
+    if raw.ignored {
+        let mut promoted = Vec::new();
+        for cid in child_ids {
+            promoted.extend(build_subtree(ctx, cid));
+        }
+        return promoted;
+    }
+
+    let name = raw
+        .name
+        .as_ref()
+        .and_then(RawCdpAxValue::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    let value = raw
+        .value
+        .as_ref()
+        .and_then(RawCdpAxValue::as_str)
+        .filter(|text| !text.is_empty());
+    let attributes = extract_node_attributes(raw);
+
+    let is_interactive = is_interactive_aria_role(&role);
+    let aria_ref = if is_interactive {
+        let handle = format!("e{}", ctx.next_ref_num);
+        ctx.next_ref_num += 1;
+        ctx.refs.insert(
+            handle.clone(),
+            AriaRefTarget {
+                aria_ref: handle.clone(),
+                node_id: raw.node_id.clone(),
+                role: role.clone(),
+                name: name.clone(),
+                value: value.clone(),
+                backend_node_id: raw.backend_dom_node_id,
+                bounds: raw.bounds,
+            },
+        );
+        Some(handle)
+    } else {
+        None
+    };
+
+    let mut children = Vec::new();
+    // Avoid duplicating redundant `StaticText` child when a leaf button/link/heading already carries identical `name`.
+    for cid in child_ids {
+        for child in build_subtree(ctx, cid) {
+            let redundant_leaf_text = child.role == "text"
+                && child.children.is_empty()
+                && !name.is_empty()
+                && child.name == name;
+            if !redundant_leaf_text {
+                children.push(child);
+            }
+        }
+    }
+
+    let contains_interactive =
+        is_interactive || children.iter().any(|child| child.contains_interactive);
+    ctx.node_count += 1;
+
+    vec![CompiledAriaNode {
+        node_id: raw.node_id.clone(),
+        role,
+        name,
+        value,
+        aria_ref,
+        attributes,
+        backend_node_id: raw.backend_dom_node_id,
+        bounds: raw.bounds,
+        contains_interactive,
+        children,
+    }]
 }
 
 /// Compile a flat CDP `Accessibility.getFullAXTree` node vector into a hierarchical ARIA
@@ -335,114 +442,7 @@ pub fn compile_aria_snapshot(
         .map(|n| n.node_id.as_str())
         .collect();
     if root_ids.is_empty() {
-        root_ids.push(raw_nodes[0].node_id.as_str());
-    }
-
-    struct BuilderCtx<'a> {
-        by_id: &'a HashMap<&'a str, &'a RawCdpAxNode>,
-        children_map: &'a HashMap<&'a str, Vec<&'a str>>,
-        visited: HashSet<&'a str>,
-        next_ref_num: usize,
-        refs: BTreeMap<String, AriaRefTarget>,
-        node_count: usize,
-    }
-
-    fn build_subtree<'a>(ctx: &mut BuilderCtx<'a>, node_id: &'a str) -> Vec<CompiledAriaNode> {
-        if !ctx.visited.insert(node_id) {
-            return Vec::new();
-        }
-        let Some(raw) = ctx.by_id.get(node_id).copied() else {
-            return Vec::new();
-        };
-
-        let raw_role = raw
-            .role
-            .as_ref()
-            .and_then(RawCdpAxValue::as_str)
-            .unwrap_or_else(|| "generic".to_owned());
-        let role = normalize_cdp_role(&raw_role);
-
-        // Skip Chromium's internal InlineTextBox fragments (already represented by parent StaticText).
-        if role == "inlinetextbox" {
-            return Vec::new();
-        }
-
-        let child_ids = ctx.children_map.get(node_id).cloned().unwrap_or_default();
-
-        // If `ignored == true`, promote non-ignored descendants transparently.
-        if raw.ignored {
-            let mut promoted = Vec::new();
-            for cid in child_ids {
-                promoted.extend(build_subtree(ctx, cid));
-            }
-            return promoted;
-        }
-
-        let name = raw
-            .name
-            .as_ref()
-            .and_then(RawCdpAxValue::as_str)
-            .unwrap_or_default()
-            .trim()
-            .to_owned();
-        let value = raw
-            .value
-            .as_ref()
-            .and_then(RawCdpAxValue::as_str)
-            .filter(|v| !v.is_empty());
-        let attributes = extract_node_attributes(raw);
-
-        let is_interactive = is_interactive_aria_role(&role);
-        let aria_ref = if is_interactive {
-            let handle = format!("e{}", ctx.next_ref_num);
-            ctx.next_ref_num += 1;
-            ctx.refs.insert(
-                handle.clone(),
-                AriaRefTarget {
-                    aria_ref: handle.clone(),
-                    node_id: raw.node_id.clone(),
-                    role: role.clone(),
-                    name: name.clone(),
-                    value: value.clone(),
-                    backend_node_id: raw.backend_dom_node_id,
-                    bounds: raw.bounds,
-                },
-            );
-            Some(handle)
-        } else {
-            None
-        };
-
-        let mut children = Vec::new();
-        // Avoid duplicating redundant `StaticText` child when a leaf button/link/heading already carries identical `name`.
-        for cid in child_ids {
-            for child in build_subtree(ctx, cid) {
-                let redundant_leaf_text = child.role == "text"
-                    && child.children.is_empty()
-                    && !name.is_empty()
-                    && child.name == name;
-                if !redundant_leaf_text {
-                    children.push(child);
-                }
-            }
-        }
-
-        let contains_interactive =
-            is_interactive || children.iter().any(|c| c.contains_interactive);
-        ctx.node_count += 1;
-
-        vec![CompiledAriaNode {
-            node_id: raw.node_id.clone(),
-            role,
-            name,
-            value,
-            aria_ref,
-            attributes,
-            backend_node_id: raw.backend_dom_node_id,
-            bounds: raw.bounds,
-            contains_interactive,
-            children,
-        }]
+        root_ids.extend(raw_nodes.first().map(|node| node.node_id.as_str()));
     }
 
     let mut ctx = BuilderCtx {
@@ -480,17 +480,17 @@ pub fn compile_aria_snapshot(
     }
 }
 
-fn escape_aria_quoted(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
+fn escape_aria_quoted(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
     out.push('"');
-    for ch in s.chars() {
+    for ch in text.chars() {
         match ch {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c => out.push(c),
+            other => out.push(other),
         }
     }
     out.push('"');
@@ -530,28 +530,34 @@ fn render_aria_lines(
             line.push(' ');
             line.push_str(&escape_aria_quoted(&node.name));
         }
-        if let Some(r) = &node.aria_ref {
-            line.push_str(&format!(" [ref={r}]"));
+        if let Some(handle) = &node.aria_ref {
+            line.push_str(" [ref=");
+            line.push_str(handle);
+            line.push(']');
         }
         for attr in &node.attributes {
-            line.push_str(&format!(" [{attr}]"));
+            line.push_str(" [");
+            line.push_str(attr);
+            line.push(']');
         }
 
-        let within_child_budget = options.max_depth.map(|max_d| depth < max_d).unwrap_or(true);
+        let within_child_budget = options.max_depth.is_none_or(|max_d| depth < max_d);
         let has_rendered_children = within_child_budget
             && node
                 .children
                 .iter()
-                .any(|c| !options.interactive_only || c.contains_interactive);
+                .any(|child| !options.interactive_only || child.contains_interactive);
 
         match (&node.value, has_rendered_children) {
             (Some(val), true) => {
-                line.push_str(&format!(": {}", escape_aria_quoted(val)));
+                line.push_str(": ");
+                line.push_str(&escape_aria_quoted(val));
                 out.push(line);
                 render_aria_lines(&node.children, options, depth + 1, out);
             }
             (Some(val), false) => {
-                line.push_str(&format!(": {}", escape_aria_quoted(val)));
+                line.push_str(": ");
+                line.push_str(&escape_aria_quoted(val));
                 out.push(line);
             }
             (None, true) => {
@@ -566,60 +572,59 @@ fn render_aria_lines(
     }
 }
 
+fn collect_summary_parts(node: &CompiledAriaNode, parts: &mut Vec<String>) {
+    match node.role.as_str() {
+        "document" => {
+            if !node.name.is_empty() {
+                parts.push(format!("Title: {}", node.name));
+            }
+        }
+        "heading" => {
+            if !node.name.is_empty() {
+                let level = node
+                    .attributes
+                    .iter()
+                    .find_map(|attr| attr.strip_prefix("level="))
+                    .and_then(|digits| digits.parse::<usize>().ok())
+                    .unwrap_or(1)
+                    .clamp(1, 6);
+                parts.push(format!("{} {}", "#".repeat(level), node.name));
+            }
+        }
+        "text" | "paragraph" => {
+            if !node.name.is_empty() {
+                parts.push(node.name.clone());
+            }
+        }
+        role if is_interactive_aria_role(role) => {
+            let ref_tag = node
+                .aria_ref
+                .as_deref()
+                .map_or_default(|handle| format!("[ref={handle}] "));
+            let label = if node.name.is_empty() {
+                role.to_owned()
+            } else {
+                format!("{role} {:?}", node.name)
+            };
+            if let Some(value) = &node.value {
+                parts.push(format!("{ref_tag}{label} = {value:?}"));
+            } else {
+                parts.push(format!("{ref_tag}{label}"));
+            }
+        }
+        _ => {}
+    }
+
+    for child in &node.children {
+        collect_summary_parts(child, parts);
+    }
+}
+
 fn build_readable_summary(roots: &[CompiledAriaNode]) -> String {
     let mut parts: Vec<String> = Vec::new();
 
-    fn walk(node: &CompiledAriaNode, parts: &mut Vec<String>) {
-        match node.role.as_str() {
-            "document" => {
-                if !node.name.is_empty() {
-                    parts.push(format!("Title: {}", node.name));
-                }
-            }
-            "heading" => {
-                if !node.name.is_empty() {
-                    let level = node
-                        .attributes
-                        .iter()
-                        .find_map(|a| a.strip_prefix("level="))
-                        .and_then(|s| s.parse::<usize>().ok())
-                        .unwrap_or(1)
-                        .clamp(1, 6);
-                    parts.push(format!("{} {}", "#".repeat(level), node.name));
-                }
-            }
-            "text" | "paragraph" => {
-                if !node.name.is_empty() {
-                    parts.push(node.name.clone());
-                }
-            }
-            role if is_interactive_aria_role(role) => {
-                let ref_tag = node
-                    .aria_ref
-                    .as_deref()
-                    .map(|r| format!("[ref={r}] "))
-                    .unwrap_or_default();
-                let label = if node.name.is_empty() {
-                    role.to_owned()
-                } else {
-                    format!("{role} {:?}", node.name)
-                };
-                if let Some(v) = &node.value {
-                    parts.push(format!("{ref_tag}{label} = {v:?}"));
-                } else {
-                    parts.push(format!("{ref_tag}{label}"));
-                }
-            }
-            _ => {}
-        }
-
-        for child in &node.children {
-            walk(child, parts);
-        }
-    }
-
     for root in roots {
-        walk(root, &mut parts);
+        collect_summary_parts(root, &mut parts);
     }
 
     if parts.is_empty() {

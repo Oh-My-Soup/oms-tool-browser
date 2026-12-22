@@ -109,15 +109,25 @@ impl BrowserViewport {
     /// Clamp an arbitrary viewport into the coordinate-safe `<= 1280x896` bounding box
     /// while preserving aspect ratio (matching upstream coordinate-safe sizing).
     pub fn clamp_coordinate_safe(self) -> Self {
-        let w = self.width.max(1);
-        let h = self.height.max(1);
-        let ratio_w = f64::from(COORDINATE_SAFE_VIEWPORT_WIDTH) / f64::from(w);
-        let ratio_h = f64::from(COORDINATE_SAFE_VIEWPORT_HEIGHT) / f64::from(h);
+        let width = self.width.max(1);
+        let height = self.height.max(1);
+        let ratio_w = f64::from(COORDINATE_SAFE_VIEWPORT_WIDTH) / f64::from(width);
+        let ratio_h = f64::from(COORDINATE_SAFE_VIEWPORT_HEIGHT) / f64::from(height);
         let ratio = 1.0_f64.min(ratio_w).min(ratio_h);
-        let safe_w = (f64::from(w) * ratio)
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "rounded and clamped to 1..=COORDINATE_SAFE_VIEWPORT_WIDTH"
+        )]
+        let safe_w = (f64::from(width) * ratio)
             .round()
             .clamp(1.0, f64::from(COORDINATE_SAFE_VIEWPORT_WIDTH)) as u32;
-        let safe_h = (f64::from(h) * ratio)
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "rounded and clamped to 1..=COORDINATE_SAFE_VIEWPORT_HEIGHT"
+        )]
+        let safe_h = (f64::from(height) * ratio)
             .round()
             .clamp(1.0, f64::from(COORDINATE_SAFE_VIEWPORT_HEIGHT)) as u32;
         Self {
@@ -228,7 +238,10 @@ impl ManagedTab {
             target_id: self.target_id.clone(),
             session_id: self.session_id.clone(),
             url: self.url.clone(),
-            origin: self.origin.as_ref().map(|o| o.as_str().to_owned()),
+            origin: self
+                .origin
+                .as_ref()
+                .map(|origin| origin.as_str().to_owned()),
             mode: self.mode,
             viewport: self.viewport,
             snapshot_ref_count: self.aria_refs.len(),
@@ -268,6 +281,10 @@ pub struct BrowserSupervisor {
     tabs: BTreeMap<String, ManagedTab>,
 }
 
+#[expect(
+    clippy::missing_fields_in_debug,
+    reason = "Debug shows a summary; config and client internals are left out on purpose"
+)]
 impl std::fmt::Debug for BrowserSupervisor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BrowserSupervisor")
@@ -316,7 +333,7 @@ impl BrowserSupervisor {
                     });
                 }
                 self.client = None;
-                self.config.cdp_ws_url = custom.to_owned();
+                custom.clone_into(&mut self.config.cdp_ws_url);
                 custom
             }
             _ => self.config.cdp_ws_url.as_str(),
@@ -353,7 +370,7 @@ impl BrowserSupervisor {
         // Pre-authorize initial URL BEFORE opening any CDP target!
         let pre_auth = match url
             .map(str::trim)
-            .filter(|u| !u.is_empty() && *u != "about:blank")
+            .filter(|candidate| !candidate.is_empty() && *candidate != "about:blank")
         {
             Some(target_url) => {
                 let (orig, redir) = self
@@ -369,6 +386,10 @@ impl BrowserSupervisor {
 
         // Close any previous tab under the same name first.
         if let Some(old) = self.tabs.remove(&tab_name) {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort cleanup; the tab is already dropped from the session map"
+            )]
             let _ = client.target_close_target(&old.target_id).await;
         }
 
@@ -414,7 +435,7 @@ impl BrowserSupervisor {
             tab.origin = verified
                 .final_origin
                 .as_deref()
-                .and_then(|o| NormalizedOrigin::parse(o).ok())
+                .and_then(|origin| NormalizedOrigin::parse(origin).ok())
                 .or(init_origin);
             tab.redirect_policy = redir_policy;
         }
@@ -479,7 +500,7 @@ impl BrowserSupervisor {
                 tab.origin = verified
                     .final_origin
                     .as_deref()
-                    .and_then(|o| NormalizedOrigin::parse(o).ok())
+                    .and_then(|origin| NormalizedOrigin::parse(origin).ok())
                     .or(init_origin);
                 tab.redirect_policy = redir_policy;
                 // Invalidate stale ARIA refs from prior document!
@@ -563,7 +584,7 @@ impl BrowserSupervisor {
 
         // Determine click center point from cached bounds or `DOM.getBoxModel`.
         let resolved_box = match target.bounds {
-            Some(b) => Some(b),
+            Some(bounds) => Some(bounds),
             None => match target.backend_node_id {
                 Some(backend_id) => {
                     client
@@ -575,7 +596,7 @@ impl BrowserSupervisor {
         };
 
         let (cx, cy) = match resolved_box {
-            Some(b) => b.center(),
+            Some(bounds) => bounds.center(),
             // Deterministic fallback within viewport when a headless/mock server omits layout quads.
             None => (
                 (f64::from(viewport.width) * 0.5).floor(),
@@ -598,9 +619,12 @@ impl BrowserSupervisor {
         let tab_name = normalize_tab_name(name);
 
         match (aria_ref, coords) {
-            (Some(r), _) => {
-                let (target, x, y) = self.resolve_ref_click_point(&tab_name, r).await?;
-                let session_id = self.tabs.get(&tab_name).and_then(|t| t.session_id.clone());
+            (Some(raw_ref), _) => {
+                let (target, x, y) = self.resolve_ref_click_point(&tab_name, raw_ref).await?;
+                let session_id = self
+                    .tabs
+                    .get(&tab_name)
+                    .and_then(|tab| tab.session_id.clone());
                 let client = self.ensure_client(None).await?;
                 client
                     .dispatch_left_click(session_id.as_deref(), x, y)
@@ -651,9 +675,12 @@ impl BrowserSupervisor {
         text: &str,
     ) -> Result<Value, BrowserError> {
         let tab_name = normalize_tab_name(name);
-        let focused_ref = if let Some(r) = aria_ref {
-            let (target, x, y) = self.resolve_ref_click_point(&tab_name, r).await?;
-            let session_id = self.tabs.get(&tab_name).and_then(|t| t.session_id.clone());
+        let focused_ref = if let Some(raw_ref) = aria_ref {
+            let (target, x, y) = self.resolve_ref_click_point(&tab_name, raw_ref).await?;
+            let session_id = self
+                .tabs
+                .get(&tab_name)
+                .and_then(|tab| tab.session_id.clone());
             let client = self.ensure_client(None).await?;
             client
                 .dispatch_left_click(session_id.as_deref(), x, y)
@@ -668,7 +695,10 @@ impl BrowserSupervisor {
             None
         };
 
-        let session_id = self.tabs.get(&tab_name).and_then(|t| t.session_id.clone());
+        let session_id = self
+            .tabs
+            .get(&tab_name)
+            .and_then(|tab| tab.session_id.clone());
         let client = self.ensure_client(None).await?;
         dispatch_text_keys(&client, session_id.as_deref(), text).await?;
 
@@ -688,7 +718,10 @@ impl BrowserSupervisor {
     ) -> Result<Value, BrowserError> {
         let tab_name = normalize_tab_name(name);
         let (target, x, y) = self.resolve_ref_click_point(&tab_name, aria_ref).await?;
-        let session_id = self.tabs.get(&tab_name).and_then(|t| t.session_id.clone());
+        let session_id = self
+            .tabs
+            .get(&tab_name)
+            .and_then(|tab| tab.session_id.clone());
         let client = self.ensure_client(None).await?;
 
         // Focus element via left click, clear existing text via Backspace key events, then type `value`.
@@ -699,8 +732,7 @@ impl BrowserSupervisor {
         let clear_len = target
             .value
             .as_ref()
-            .map(|v| v.chars().count())
-            .unwrap_or(1)
+            .map_or(1, |text| text.chars().count())
             .max(1);
         for _ in 0..clear_len {
             dispatch_named_key(&client, session_id.as_deref(), "Backspace").await?;
@@ -733,9 +765,12 @@ impl BrowserSupervisor {
             ));
         }
         let tab_name = normalize_tab_name(name);
-        if let Some(r) = aria_ref {
-            let (_, x, y) = self.resolve_ref_click_point(&tab_name, r).await?;
-            let session_id = self.tabs.get(&tab_name).and_then(|t| t.session_id.clone());
+        if let Some(raw_ref) = aria_ref {
+            let (_, x, y) = self.resolve_ref_click_point(&tab_name, raw_ref).await?;
+            let session_id = self
+                .tabs
+                .get(&tab_name)
+                .and_then(|tab| tab.session_id.clone());
             let client = self.ensure_client(None).await?;
             client
                 .dispatch_left_click(session_id.as_deref(), x, y)
@@ -746,7 +781,10 @@ impl BrowserSupervisor {
             });
         }
 
-        let session_id = self.tabs.get(&tab_name).and_then(|t| t.session_id.clone());
+        let session_id = self
+            .tabs
+            .get(&tab_name)
+            .and_then(|tab| tab.session_id.clone());
         let client = self.ensure_client(None).await?;
         let canonical_key = dispatch_named_key(&client, session_id.as_deref(), key.trim()).await?;
 
@@ -859,9 +897,9 @@ impl BrowserSupervisor {
             .await?;
         let raw_bytes = base64::engine::general_purpose::STANDARD
             .decode(b64.trim())
-            .map_err(|e| BrowserError::CdpProtocol {
+            .map_err(|error| BrowserError::CdpProtocol {
                 code: None,
-                message: format!("Page.captureScreenshot returned invalid base64 payload: {e}"),
+                message: format!("Page.captureScreenshot returned invalid base64 payload: {error}"),
             })?;
 
         let mut hasher = Sha256::new();
@@ -918,6 +956,10 @@ impl BrowserSupervisor {
             let old_tabs = std::mem::take(&mut self.tabs);
             if let Some(client) = &self.client {
                 for (tab_name, tab) in old_tabs {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort cleanup; the tab is already dropped from the session map"
+                    )]
                     let _ = client.target_close_target(&tab.target_id).await;
                     dropped_tabs.push(tab_name);
                 }
@@ -945,6 +987,10 @@ impl BrowserSupervisor {
             let existing = std::mem::take(&mut self.tabs);
             for (tab_name, tab) in existing {
                 if let Some(client) = &self.client {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort cleanup; the tab is already dropped from the session map"
+                    )]
                     let _ = client.target_close_target(&tab.target_id).await;
                 }
                 closed.push(tab_name);
@@ -960,6 +1006,10 @@ impl BrowserSupervisor {
                 tab_name: tab_name.clone(),
             })?;
         if let Some(client) = &self.client {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort cleanup; the tab is already dropped from the session map"
+            )]
             let _ = client.target_close_target(&tab.target_id).await;
         }
         closed.push(tab_name);
@@ -996,15 +1046,15 @@ async fn dispatch_text_keys(
     text: &str,
 ) -> Result<(), BrowserError> {
     for ch in text.chars() {
-        let s = ch.to_string();
+        let key_text = ch.to_string();
         client
             .input_dispatch_key_event(
                 session_id,
                 &DispatchKeyEventParams {
                     event_type: "keyDown".to_owned(),
-                    key: Some(s.clone()),
+                    key: Some(key_text.clone()),
                     code: None,
-                    text: Some(s.clone()),
+                    text: Some(key_text.clone()),
                     windows_virtual_key_code: Some(ch as u32),
                 },
             )
@@ -1014,7 +1064,7 @@ async fn dispatch_text_keys(
                 session_id,
                 &DispatchKeyEventParams {
                     event_type: "keyUp".to_owned(),
-                    key: Some(s),
+                    key: Some(key_text),
                     code: None,
                     text: None,
                     windows_virtual_key_code: Some(ch as u32),
@@ -1048,15 +1098,15 @@ async fn dispatch_named_key(
         _ => {
             let mut chars = raw_key.chars();
             if let (Some(ch), None) = (chars.next(), chars.next()) {
-                let s = ch.to_string();
+                let key_text = ch.to_string();
                 client
                     .input_dispatch_key_event(
                         session_id,
                         &DispatchKeyEventParams {
                             event_type: "keyDown".to_owned(),
-                            key: Some(s.clone()),
+                            key: Some(key_text.clone()),
                             code: None,
-                            text: Some(s.clone()),
+                            text: Some(key_text.clone()),
                             windows_virtual_key_code: Some(ch as u32),
                         },
                     )
@@ -1066,14 +1116,14 @@ async fn dispatch_named_key(
                         session_id,
                         &DispatchKeyEventParams {
                             event_type: "keyUp".to_owned(),
-                            key: Some(s.clone()),
+                            key: Some(key_text.clone()),
                             code: None,
                             text: None,
                             windows_virtual_key_code: Some(ch as u32),
                         },
                     )
                     .await?;
-                return Ok(s);
+                return Ok(key_text);
             }
             return Err(BrowserError::InvalidArgument(format!(
                 "unsupported browser key `{raw_key}`"
@@ -1108,12 +1158,16 @@ async fn dispatch_named_key(
     Ok(key.to_owned())
 }
 
+#[expect(
+    clippy::indexing_slicing,
+    reason = "both indices are nibbles below 16 and HEX has 16 entries"
+)]
 fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
+    for &byte in bytes {
+        out.push(HEX[usize::from(byte >> 4)] as char);
+        out.push(HEX[usize::from(byte & 0x0f)] as char);
     }
     out
 }
@@ -1201,11 +1255,16 @@ impl BrowserTool {
 #[async_trait]
 impl Tool for BrowserTool {
     fn descriptor(&self) -> ToolDescriptor {
+        #[expect(
+            clippy::expect_used,
+            reason = "the handle is a non-empty string constant that always validates"
+        )]
         let nav_handle = ResourceHandleId::new(BROWSER_NAV_CAPABILITY_HANDLE)
             .expect("static capability handle valid");
-        let cdp_origin = NormalizedOrigin::parse(&self.default_cdp_ws_url)
-            .map(|o| format!("http://{}:{}", o.host(), o.port()))
-            .unwrap_or_else(|_| "http://127.0.0.1:9222".to_owned());
+        let cdp_origin = NormalizedOrigin::parse(&self.default_cdp_ws_url).map_or_else(
+            |_| "http://127.0.0.1:9222".to_owned(),
+            |origin| format!("http://{}:{}", origin.host(), origin.port()),
+        );
 
         ToolDescriptor {
             tool_id: BROWSER_TOOL_ID.to_owned(),
@@ -1283,8 +1342,8 @@ impl Tool for BrowserTool {
         }
 
         let input: BrowserToolInput = serde_json::from_value(invocation.arguments_json.clone())
-            .map_err(|e| {
-                SdkError::InvalidArgument(format!("invalid browser tool arguments: {e}"))
+            .map_err(|error| {
+                SdkError::InvalidArgument(format!("invalid browser tool arguments: {error}"))
             })?;
 
         let authority = classify_browser_action(input.action);
@@ -1422,7 +1481,7 @@ impl Tool for BrowserTool {
             }
 
             BrowserActionKind::Fill => {
-                let r = input.aria_ref.as_deref().ok_or_else(|| {
+                let aria_ref = input.aria_ref.as_deref().ok_or_else(|| {
                     SdkError::InvalidArgument("`fill` requires a `ref` handle".to_owned())
                 })?;
                 let val = input
@@ -1432,10 +1491,10 @@ impl Tool for BrowserTool {
                     .ok_or_else(|| {
                         SdkError::InvalidArgument("`fill` requires `value` or `text`".to_owned())
                     })?;
-                let res = sup.fill(input.name.as_deref(), r, val).await?;
+                let res = sup.fill(input.name.as_deref(), aria_ref, val).await?;
                 Ok(ToolOutput {
                     content_blocks: vec![ContentBlock::Text {
-                        text: format!("Filled `{r}` with {} chars", val.chars().count()),
+                        text: format!("Filled `{aria_ref}` with {} chars", val.chars().count()),
                     }],
                     details_json: res,
                     is_error: false,
@@ -1472,7 +1531,10 @@ impl Tool for BrowserTool {
                     .await?;
                 Ok(ToolOutput {
                     content_blocks: vec![ContentBlock::Text {
-                        text: format!("Evaluated expression: {}", res["value"]),
+                        text: format!(
+                            "Evaluated expression: {}",
+                            res.get("value").unwrap_or(&Value::Null)
+                        ),
                     }],
                     details_json: res,
                     is_error: false,
@@ -1585,6 +1647,10 @@ impl BrowserEvaluateTool {
 #[async_trait]
 impl Tool for BrowserEvaluateTool {
     fn descriptor(&self) -> ToolDescriptor {
+        #[expect(
+            clippy::expect_used,
+            reason = "the handle is a non-empty string constant that always validates"
+        )]
         let eval_handle = ResourceHandleId::new(BROWSER_EVAL_CAPABILITY_HANDLE)
             .expect("static capability handle valid");
         ToolDescriptor {
@@ -1624,8 +1690,8 @@ impl Tool for BrowserEvaluateTool {
         }
 
         let input: BrowserEvaluateInput = serde_json::from_value(invocation.arguments_json.clone())
-            .map_err(|e| {
-                SdkError::InvalidArgument(format!("invalid browser_evaluate arguments: {e}"))
+            .map_err(|error| {
+                SdkError::InvalidArgument(format!("invalid browser_evaluate arguments: {error}"))
             })?;
 
         let expr = input
@@ -1643,7 +1709,10 @@ impl Tool for BrowserEvaluateTool {
             .await?;
         Ok(ToolOutput {
             content_blocks: vec![ContentBlock::Text {
-                text: format!("Evaluated expression: {}", res["value"]),
+                text: format!(
+                    "Evaluated expression: {}",
+                    res.get("value").unwrap_or(&Value::Null)
+                ),
             }],
             details_json: res,
             is_error: false,
