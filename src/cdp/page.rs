@@ -43,6 +43,20 @@ impl CdpClient {
             })
     }
 
+    /// `Page.getFrameTree` -> returns the id of the main frame, if the endpoint reports one.
+    pub(crate) async fn page_main_frame_id(
+        &self,
+        session_id: Option<&str>,
+    ) -> Result<Option<String>, BrowserError> {
+        let res = self
+            .send_command("Page.getFrameTree", json!({}), session_id)
+            .await?;
+        Ok(res
+            .pointer("/frameTree/frame/id")
+            .and_then(Value::as_str)
+            .map(str::to_owned))
+    }
+
     /// `Page.stopLoading` best-effort abort on the target session.
     pub async fn page_stop_loading(&self, session_id: Option<&str>) -> Result<(), BrowserError> {
         #[expect(
@@ -84,7 +98,10 @@ impl CdpClient {
     }
 
     /// Execute `Page.navigate` while monitoring async `Page.frameNavigated` and `Page.loadEventFired`
-    /// events, enforcing RFC-0001 `B5` origin reauthorization on EVERY navigation hop.
+    /// events, enforcing RFC-0001 `B5` origin reauthorization on every document the main frame shows.
+    ///
+    /// This sees a document only after its request was sent. The supervisor checks the requests
+    /// themselves, including those of embedded frames, before they are sent.
     ///
     /// If any `Page.frameNavigated` event lands on an ungranted cross-origin URL or SSRF address,
     /// immediately aborts loading, closes `target_id` fail-closed, and returns `BrowserError::RedirectOriginDenied`!
@@ -147,6 +164,10 @@ impl CdpClient {
                     }
 
                     if ev.method == "Page.frameNavigated" {
+                        if ev.params.pointer("/frame/parentId").is_some() {
+                            // An embedded frame. If its address was refused, it shows an error page.
+                            continue;
+                        }
                         let nav_url = ev
                             .params
                             .get("frame")

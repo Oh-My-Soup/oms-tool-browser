@@ -1,6 +1,8 @@
 //! Fail-closed SSRF defense, `NetworkConnect` origin authorization, mid-navigation
 //! redirect reauthorization (RFC-0001 v5 §4.3, `B5`), and `BrowserEval` capability gating.
 
+mod subresource;
+
 use std::{
     collections::BTreeSet,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
@@ -12,6 +14,7 @@ use oms_contracts::{
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+pub use self::subresource::SubresourceRule;
 use crate::error::BrowserError;
 
 /// Opaque resource handle required in `CapabilitySpec::ProcessSpawn` to unlock `evaluate`.
@@ -564,6 +567,17 @@ pub fn validate_navigation_url_with_options(
     NormalizedOrigin::from_url(&parsed).map(Some)
 }
 
+/// Which origins the capabilities of a call can grant.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GrantRule {
+    /// Any origin that is not blocked.
+    #[default]
+    AnyOrigin,
+    /// Only those in `allowed_origins`, whatever the call is granted.
+    AllowedOrigins,
+}
+
 /// Configured origin allowlist, redirect policy, and capability rules for [`crate::BrowserSupervisor`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BrowserSecurityPolicy {
@@ -571,6 +585,9 @@ pub struct BrowserSecurityPolicy {
     pub allowed_origins: BTreeSet<NormalizedOrigin>,
     /// Default redirect policy applied to statically configured `allowed_origins`.
     pub default_redirect_policy: RedirectPolicy,
+    /// Which origins a call may be granted (defaults to any).
+    #[serde(default)]
+    pub grant_rule: GrantRule,
     /// Whether `data:` URLs are explicitly approved (defaults to `false` — fail-closed).
     pub allow_data_urls: bool,
     /// Whether loopback navigation targets (`127.0.0.0/8`, `::1`, `localhost`) are permitted (defaults to `false`).
@@ -579,6 +596,9 @@ pub struct BrowserSecurityPolicy {
     /// Whether RFC1918 / ULA / `.internal` private-network navigation targets are permitted (defaults to `false`).
     #[serde(default)]
     pub allow_private_networks: bool,
+    /// Which subresources a page may load (defaults to granted origins only).
+    #[serde(default)]
+    pub subresource_rule: SubresourceRule,
     /// Static capabilities held by direct Rust library callers when no `ToolInvocation` envelope is used.
     pub static_capabilities: BTreeSet<BrowserCapability>,
 }
@@ -590,9 +610,11 @@ impl Default for BrowserSecurityPolicy {
         Self {
             allowed_origins: BTreeSet::new(),
             default_redirect_policy: RedirectPolicy::SameOriginOnly,
+            grant_rule: GrantRule::default(),
             allow_data_urls: false,
             allow_loopback: false,
             allow_private_networks: false,
+            subresource_rule: SubresourceRule::default(),
             static_capabilities,
         }
     }
@@ -614,6 +636,14 @@ impl BrowserSecurityPolicy {
     pub fn with_allow_private_networks(mut self, allow: bool) -> Self {
         self.allow_private_networks = allow;
         self
+    }
+
+    /// The origin of a page URL, or `None` if it has none (`about:blank`, permitted `data:` URLs).
+    pub(crate) fn page_origin(
+        &self,
+        raw_url: &str,
+    ) -> Result<Option<NormalizedOrigin>, BrowserError> {
+        self.validate_url(raw_url, self.allow_data_urls)
     }
 
     fn validate_url(
@@ -638,6 +668,17 @@ impl BrowserSecurityPolicy {
         };
         self.allowed_origins.insert(norm);
         Ok(self)
+    }
+
+    /// Choose which origins a call may be granted.
+    pub fn with_grant_rule(mut self, rule: GrantRule) -> Self {
+        self.grant_rule = rule;
+        self
+    }
+
+    /// Whether a call may ask for `origin`.
+    pub(crate) fn may_be_granted(&self, origin: &NormalizedOrigin) -> bool {
+        self.grant_rule == GrantRule::AnyOrigin || self.allowed_origins.contains(origin)
     }
 
     /// Configure the default [`RedirectPolicy`] for statically allowed origins.
@@ -683,7 +724,7 @@ impl BrowserSecurityPolicy {
                         let proto_matches = (norm.scheme() == "http"
                             && *protocol == NetworkProtocol::Http)
                             || (norm.scheme() == "https" && *protocol == NetworkProtocol::Https);
-                        if proto_matches {
+                        if proto_matches && self.may_be_granted(&norm) {
                             out.push((norm, redirect_policy.clone()));
                         }
                     }
@@ -731,8 +772,9 @@ impl BrowserSecurityPolicy {
         })
     }
 
-    /// Re-verify every `Page.frameNavigated` event URL during navigation (RFC-0001 `B5`), and the
-    /// document a tab shows before and after each later page operation.
+    /// Verify each redirect of a navigation before it is requested (RFC-0001 `B5`), every
+    /// `Page.frameNavigated` event URL of the main frame during navigation, and the document a tab
+    /// shows before and after each later page operation.
     ///
     /// If the page redirects to an SSRF endpoint, a forbidden scheme (`file://`, etc.), or
     /// cross-origin to an ungranted domain (including transitioning from `http(s)` to `data:`),

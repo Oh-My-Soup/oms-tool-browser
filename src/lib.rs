@@ -6,8 +6,11 @@
 //! - Fail-closed SSRF & scheme filter rejecting `file://`, `chrome://`, `devtools://`, `javascript:`,
 //!   unapproved `data:`, and cloud-metadata / link-local addresses (`169.254.169.254`, `100.100.100.200`,
 //!   `metadata.google.internal`, `fd00:ec2::254`, `[fe80::]/10`, `0.0.0.0`) prior to `Page.navigate`.
-//! - Live `Page.frameNavigated` redirect origin re-verification (`B5`): cross-origin redirects to
-//!   ungranted origins immediately abort loading, close the CDP target, and return `RedirectOriginDenied`.
+//! - Every request of a tab is held back by the browser until it is checked (`B5`): navigations, each
+//!   redirect, and subresources ([`SubresourceRule`]). A redirect of the page to an ungranted origin is
+//!   never sent; it closes the CDP target and returns `RedirectOriginDenied`.
+//! - Frames, workers and windows that a page creates start only once their requests are held back too.
+//!   WebSocket and WebRTC connections are outside of what the browser can hold back.
 //! - Every later page operation checks the document the main frame shows at that moment, so a page that
 //!   leaves the allowed origins after loading is closed and none of its content is returned.
 //! - Arbitrary JS execution (`evaluate`) is strictly gated behind `BrowserEval` (`browser-eval`,
@@ -45,8 +48,8 @@ use oms_sdk::{RpcToolServer, SdkError, default_handshake_info};
 use oms_wire::{WireLimits, proto::HandshakeInfo};
 pub use policy::{
     BROWSER_EVAL_CAPABILITY_HANDLE, BROWSER_NAV_CAPABILITY_HANDLE, BrowserActionAuthority,
-    BrowserActionKind, BrowserCapability, BrowserSecurityPolicy, NormalizedOrigin,
-    classify_browser_action, is_loopback_relay_url, validate_navigation_url,
+    BrowserActionKind, BrowserCapability, BrowserSecurityPolicy, GrantRule, NormalizedOrigin,
+    SubresourceRule, classify_browser_action, is_loopback_relay_url, validate_navigation_url,
     validate_navigation_url_with_options,
 };
 use tokio::sync::Mutex;

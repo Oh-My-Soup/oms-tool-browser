@@ -8,7 +8,7 @@ use tokio::sync::broadcast::{Receiver, error::TryRecvError};
 
 use crate::{
     aria::AriaRefTarget,
-    browser::{config::BrowserMode, viewport::BrowserViewport},
+    browser::{config::BrowserMode, request_guard::RequestGuard, viewport::BrowserViewport},
     cdp::{CdpClient, CdpEvent, main_frame_navigation_url},
     error::BrowserError,
     policy::{BrowserSecurityPolicy, NormalizedOrigin},
@@ -47,6 +47,8 @@ pub(super) struct ManagedTab {
     pub(super) mode: BrowserMode,
     pub(super) viewport: BrowserViewport,
     pub(super) aria_refs: BTreeMap<String, AriaRefTarget>,
+    /// Checks the requests of the page before they are sent.
+    pub(super) requests: RequestGuard,
 }
 
 impl ManagedTab {

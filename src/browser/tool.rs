@@ -4,9 +4,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use oms_contracts::{
-    ApprovalSeverity, CapabilitySpec, ContentBlock, MountMode, NetworkProtocol, RedirectPolicy,
-    ResourceHandleId, SchedulingClass, SpeculationClass, ToolDescriptor, ToolInvocation,
-    ToolOutput,
+    ApprovalSeverity, CapabilitySpec, ConflictFootprint, ContentBlock, MountMode, NetworkProtocol,
+    RedirectPolicy, ResourceHandleId, SchedulingClass, SpeculationClass, ToolDescriptor,
+    ToolInvocation, ToolOutput,
 };
 use oms_sdk::{SdkError, Tool, ToolExecutionContext};
 use serde::Deserialize;
@@ -18,6 +18,7 @@ use crate::{
     browser::{
         config::{BrowserMode, BrowserToolConfig},
         supervisor::BrowserSupervisor,
+        tab::normalize_tab_name,
         viewport::{
             BrowserViewport, COORDINATE_SAFE_VIEWPORT_HEIGHT, COORDINATE_SAFE_VIEWPORT_WIDTH,
         },
@@ -108,22 +109,124 @@ impl BrowserTool {
     pub fn supervisor(&self) -> &Arc<Mutex<BrowserSupervisor>> {
         &self.supervisor
     }
-}
 
-#[async_trait]
-impl Tool for BrowserTool {
-    fn descriptor(&self) -> ToolDescriptor {
+    fn connection_capabilities(&self, cdp_ws_url: Option<&str>) -> Vec<CapabilitySpec> {
         #[expect(
             clippy::expect_used,
             reason = "the handle is a non-empty string constant that always validates"
         )]
         let nav_handle = ResourceHandleId::new(BROWSER_NAV_CAPABILITY_HANDLE)
             .expect("static capability handle valid");
-        let cdp_origin = NormalizedOrigin::parse(&self.default_cdp_ws_url).map_or_else(
-            |_| "http://127.0.0.1:9222".to_owned(),
-            |origin| format!("http://{}:{}", origin.host(), origin.port()),
-        );
+        let cdp_origin = NormalizedOrigin::parse(cdp_ws_url.unwrap_or(&self.default_cdp_ws_url))
+            .map_or_else(
+                |_| "http://127.0.0.1:9222".to_owned(),
+                |origin| format!("http://{}:{}", origin.host(), origin.port()),
+            );
+        vec![
+            CapabilitySpec::NetworkConnect {
+                origin: cdp_origin,
+                protocol: NetworkProtocol::Tcp,
+                redirect_policy: RedirectPolicy::SameOriginOnly,
+            },
+            CapabilitySpec::ProcessSpawn {
+                allowed_program_handles: vec![nav_handle],
+                allow_network: true,
+            },
+        ]
+    }
+}
 
+fn parse_browser_input(arguments: &Value) -> Result<BrowserToolInput, SdkError> {
+    BrowserToolInput::deserialize(arguments).map_err(|error| {
+        SdkError::InvalidArgument(format!("invalid browser tool arguments: {error}"))
+    })
+}
+
+/// The page that a call opens or uses.
+#[derive(Clone, Copy)]
+enum CallPage<'a> {
+    Blank,
+    Url(&'a str),
+    ShownIn(Option<&'a str>),
+}
+
+/// Page origins that a call needs: the one of `page`, and those that the user has allowed for
+/// every page. It does no I/O.
+///
+/// If another call holds the supervisor, only what the arguments say is known. The call is then
+/// refused when it runs, because it lacks the origin of its tab.
+fn page_capabilities(
+    supervisor: &Mutex<BrowserSupervisor>,
+    page: CallPage<'_>,
+) -> Result<Vec<CapabilitySpec>, SdkError> {
+    let Ok(supervisor) = supervisor.try_lock() else {
+        let CallPage::Url(url) = page else {
+            return Ok(Vec::new());
+        };
+        return Ok(origin_capability(&NormalizedOrigin::parse(url)?)
+            .into_iter()
+            .collect());
+    };
+    let policy = supervisor.policy();
+    let named = match page {
+        CallPage::Blank => None,
+        CallPage::Url(url) => policy.page_origin(url)?,
+        CallPage::ShownIn(tab) => supervisor.shown_origin(tab)?.cloned(),
+    };
+    if let Some(origin) = named
+        .as_ref()
+        .filter(|origin| !policy.may_be_granted(origin))
+    {
+        return Err(SdkError::CapabilityDenied(format!(
+            "`{}` is not one of the allowed browser origins, and nobody is asked about this call",
+            origin.as_str()
+        )));
+    }
+    Ok(named
+        .iter()
+        .chain(
+            policy
+                .allowed_origins
+                .iter()
+                .filter(|allowed| named.as_ref() != Some(*allowed)),
+        )
+        .filter_map(origin_capability)
+        .collect())
+}
+
+fn origin_capability(origin: &NormalizedOrigin) -> Option<CapabilitySpec> {
+    let protocol = match origin.scheme() {
+        "http" => NetworkProtocol::Http,
+        "https" => NetworkProtocol::Https,
+        _ => return None,
+    };
+    Some(CapabilitySpec::NetworkConnect {
+        origin: origin.as_str().to_owned(),
+        protocol,
+        redirect_policy: RedirectPolicy::SameOriginOnly,
+    })
+}
+
+/// Calls on one tab run one after the other. A call that touches all tabs waits for all others.
+fn tab_footprint(tab: Option<&str>, all_tabs: bool) -> Option<ConflictFootprint> {
+    let tabs = vec![ResourceHandleId::new("browser-tabs").ok()?];
+    Some(if all_tabs {
+        ConflictFootprint {
+            write_resources: tabs,
+            ..ConflictFootprint::default()
+        }
+    } else {
+        ConflictFootprint {
+            read_resources: tabs,
+            exclusive_lock_keys: vec![format!("browser-tab:{}", normalize_tab_name(tab))],
+            ..ConflictFootprint::default()
+        }
+    })
+}
+
+#[async_trait]
+impl Tool for BrowserTool {
+    fn descriptor(&self) -> ToolDescriptor {
         ToolDescriptor {
             tool_id: BROWSER_TOOL_ID.to_owned(),
             description: "Pure-Rust CDP browser automation with ARIA accessibility snapshots (`[ref=e1]`), coordinate-safe `1280x896` screenshots, SSRF + redirect origin fencing (`B5`), and explicit `BrowserEval` gating."
@@ -174,18 +277,39 @@ impl Tool for BrowserTool {
             approval_severity: ApprovalSeverity::Medium,
             speculation_class: SpeculationClass::None,
             mount_mode: MountMode::TopLevel,
-            required_capabilities: vec![
-                CapabilitySpec::NetworkConnect {
-                    origin: cdp_origin,
-                    protocol: NetworkProtocol::Tcp,
-                    redirect_policy: RedirectPolicy::SameOriginOnly,
-                },
-                CapabilitySpec::ProcessSpawn {
-                    allowed_program_handles: vec![nav_handle],
-                    allow_network: true,
-                },
-            ],
+            required_capabilities: self.connection_capabilities(None),
         }
+    }
+
+    fn invocation_capabilities(&self, arguments: &Value) -> Result<Vec<CapabilitySpec>, SdkError> {
+        let input = parse_browser_input(arguments)?;
+        let mut capabilities = self.connection_capabilities(input.cdp_ws_url.as_deref());
+        match input.action {
+            BrowserActionKind::Tabs | BrowserActionKind::Mode | BrowserActionKind::Close => {}
+            BrowserActionKind::Open | BrowserActionKind::Navigate => {
+                // Without a URL, `open` shows an empty page and `navigate` is refused.
+                let page = match input.url.as_deref().map(str::trim) {
+                    None | Some("" | "about:blank") => CallPage::Blank,
+                    Some(url) => CallPage::Url(url),
+                };
+                capabilities.extend(page_capabilities(&self.supervisor, page)?);
+            }
+            _ => capabilities.extend(page_capabilities(
+                &self.supervisor,
+                CallPage::ShownIn(input.name.as_deref()),
+            )?),
+        }
+        Ok(capabilities)
+    }
+
+    fn invocation_footprint(&self, arguments: &Value) -> Option<ConflictFootprint> {
+        let input = parse_browser_input(arguments).ok()?;
+        let all_tabs = match input.action {
+            BrowserActionKind::Tabs | BrowserActionKind::Mode => true,
+            BrowserActionKind::Close => input.all.unwrap_or(false),
+            _ => false,
+        };
+        tab_footprint(input.name.as_deref(), all_tabs)
     }
 
     async fn execute(
@@ -199,10 +323,7 @@ impl Tool for BrowserTool {
             ));
         }
 
-        let input: BrowserToolInput = serde_json::from_value(invocation.arguments_json.clone())
-            .map_err(|error| {
-                SdkError::InvalidArgument(format!("invalid browser tool arguments: {error}"))
-            })?;
+        let input = parse_browser_input(&invocation.arguments_json)?;
 
         let authority = classify_browser_action(input.action);
         ctx.progress
@@ -524,6 +645,12 @@ impl BrowserEvaluateTool {
     }
 }
 
+fn parse_evaluate_input(arguments: &Value) -> Result<BrowserEvaluateInput, SdkError> {
+    BrowserEvaluateInput::deserialize(arguments).map_err(|error| {
+        SdkError::InvalidArgument(format!("invalid browser_evaluate arguments: {error}"))
+    })
+}
+
 #[async_trait]
 impl Tool for BrowserEvaluateTool {
     fn descriptor(&self) -> ToolDescriptor {
@@ -558,6 +685,20 @@ impl Tool for BrowserEvaluateTool {
         }
     }
 
+    fn invocation_capabilities(&self, arguments: &Value) -> Result<Vec<CapabilitySpec>, SdkError> {
+        let input = parse_evaluate_input(arguments)?;
+        let mut capabilities = self.descriptor().required_capabilities;
+        capabilities.extend(page_capabilities(
+            &self.supervisor,
+            CallPage::ShownIn(input.name.as_deref()),
+        )?);
+        Ok(capabilities)
+    }
+
+    fn invocation_footprint(&self, arguments: &Value) -> Option<ConflictFootprint> {
+        tab_footprint(parse_evaluate_input(arguments).ok()?.name.as_deref(), false)
+    }
+
     async fn execute(
         &self,
         invocation: ToolInvocation,
@@ -569,10 +710,7 @@ impl Tool for BrowserEvaluateTool {
             ));
         }
 
-        let input: BrowserEvaluateInput = serde_json::from_value(invocation.arguments_json.clone())
-            .map_err(|error| {
-                SdkError::InvalidArgument(format!("invalid browser_evaluate arguments: {error}"))
-            })?;
+        let input = parse_evaluate_input(&invocation.arguments_json)?;
 
         let expr = input
             .expression

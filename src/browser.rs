@@ -5,6 +5,7 @@
 
 mod config;
 mod key_input;
+mod request_guard;
 mod supervisor;
 mod tab;
 mod tool;

@@ -1,6 +1,7 @@
 //! Domain error types for `oms-tool-browser` (RFC-0001 v5 §4.3, B5).
 
 use oms_sdk::SdkError;
+use oms_wire::WireError;
 use thiserror::Error;
 
 /// Typed errors emitted by the CDP client, SSRF/origin policy engine, ARIA snapshot
@@ -61,6 +62,14 @@ pub enum BrowserError {
     #[error("[CdpTransport] {0}")]
     CdpTransport(String),
 
+    /// The connection ended during an operation. The browser may have carried it out.
+    #[error("[ConnectionLost] {0}")]
+    ConnectionLost(String),
+
+    /// The browser did not accept the connection in time, so nothing was sent to it.
+    #[error("[ConnectTimeout] no CDP connection to `{ws_url}` within {timeout_ms}ms")]
+    ConnectTimeout { ws_url: String, timeout_ms: u64 },
+
     /// Operation exceeded its deadline.
     #[error("[Timeout] browser `{operation}` timed out after {timeout_ms}ms")]
     Timeout { operation: String, timeout_ms: u64 },
@@ -89,10 +98,14 @@ impl From<BrowserError> for SdkError {
             }
             BrowserError::InvalidArgument(_) => SdkError::InvalidArgument(err.to_string()),
             BrowserError::Cancelled(_) => SdkError::Cancelled(err.to_string()),
+            BrowserError::Timeout { .. } => SdkError::TimedOut(err.to_string()),
+            BrowserError::ConnectionLost(_) => {
+                SdkError::ConnectionLost(WireError::ConnectionClosed(err.to_string()))
+            }
             BrowserError::TabNotClosed { .. }
             | BrowserError::CdpProtocol { .. }
             | BrowserError::CdpTransport(_)
-            | BrowserError::Timeout { .. } => SdkError::Internal(err.to_string()),
+            | BrowserError::ConnectTimeout { .. } => SdkError::Internal(err.to_string()),
         }
     }
 }

@@ -16,6 +16,7 @@ use crate::{
     browser::{
         config::{BrowserMode, BrowserToolConfig},
         key_input::{dispatch_named_key, dispatch_text_keys},
+        request_guard::RequestGuard,
         tab::{ManagedTab, ManagedTabSummary, PageAccess, normalize_tab_name},
         viewport::{
             BrowserViewport, COORDINATE_SAFE_VIEWPORT_HEIGHT, COORDINATE_SAFE_VIEWPORT_WIDTH,
@@ -103,6 +104,18 @@ impl BrowserSupervisor {
         &self.config.policy
     }
 
+    /// Origin of the page that a tab shows. `None` for an empty page.
+    pub(super) fn shown_origin(
+        &self,
+        tab: Option<&str>,
+    ) -> Result<Option<&NormalizedOrigin>, BrowserError> {
+        let tab_name = normalize_tab_name(tab);
+        match self.tabs.get(&tab_name) {
+            Some(tab) => Ok(tab.document_origin.as_ref()),
+            None => Err(BrowserError::TabNotFound { tab_name }),
+        }
+    }
+
     async fn ensure_client(
         &mut self,
         override_ws_url: Option<&str>,
@@ -174,17 +187,25 @@ impl BrowserSupervisor {
         }
 
         let target_id = client.target_create_target("about:blank").await?;
-        let session_id = client.target_attach_to_target(&target_id).await?;
-        client.page_enable(session_id.as_deref()).await?;
-        client
-            .set_viewport_metrics(
-                session_id.as_deref(),
-                safe_viewport.width,
-                safe_viewport.height,
-                safe_viewport.scale,
-                safe_viewport.is_mobile,
-            )
-            .await?;
+        let prepared = prepare_target(
+            &client,
+            &target_id,
+            safe_viewport,
+            &self.config.policy,
+            granted_caps,
+        )
+        .await;
+        let (session_id, requests) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort cleanup of an empty tab; the error above is the one to report"
+                )]
+                let _ = client.target_post_close(&target_id).await;
+                return Err(error);
+            }
+        };
 
         let tab = ManagedTab {
             name: tab_name.clone(),
@@ -199,6 +220,7 @@ impl BrowserSupervisor {
             mode: self.mode,
             viewport: safe_viewport,
             aria_refs: BTreeMap::new(),
+            requests,
         };
 
         // Track the tab before navigating, so that a failed navigation cannot leave it forgotten.
@@ -214,7 +236,7 @@ impl BrowserSupervisor {
     }
 
     /// Navigate an existing managed tab to `url`, enforcing pre-flight SSRF & `NetworkConnect`
-    /// verification AND live `Page.frameNavigated` cross-origin redirect reauthorization (`B5`).
+    /// verification AND reauthorization of every redirect before it is requested (`B5`).
     pub async fn navigate_tab(
         &mut self,
         name: Option<&str>,
@@ -243,13 +265,16 @@ impl BrowserSupervisor {
             // Set before navigating: the page can still arrive after the wait below gave up.
             tab.navigation_origin.clone_from(&init_origin);
             tab.redirect_policy.clone_from(&redir_policy);
+            tab.requests
+                .update(tab.document_origin.as_ref(), granted_caps);
+            // This navigation replaces whatever the page tried before.
+            tab.requests.take_denied_navigation();
             (tab.target_id.clone(), tab.session_id.clone())
         };
 
-        // 2. Navigate with live `Page.frameNavigated` re-verification.
-        // `navigate_verified` tries to close `target_id` before it returns `RedirectOriginDenied`,
-        // but does not report whether that worked, so the tab is dropped only once that is known.
-        match client
+        // 2. Navigate. The request guard of the tab stops a denied redirect before it is sent, and
+        // `navigate_verified` checks again what the main frame shows.
+        let outcome = client
             .navigate_verified(
                 &target_id,
                 session_id.as_deref(),
@@ -260,8 +285,17 @@ impl BrowserSupervisor {
                 granted_caps,
                 Duration::from_millis(self.config.navigation_wait_ms),
             )
-            .await
-        {
+            .await;
+        let denied = self
+            .tabs
+            .get(&tab_name)
+            .and_then(|tab| tab.requests.take_denied_navigation());
+        if let Some(denial) = denied {
+            return Err(self.close_denied_tab(&tab_name, denial).await);
+        }
+        // `navigate_verified` tries to close `target_id` before it returns `RedirectOriginDenied`,
+        // but does not report whether that worked, so the tab is dropped only once that is known.
+        match outcome {
             Ok(verified) => {
                 let tab =
                     self.tabs
@@ -278,6 +312,8 @@ impl BrowserSupervisor {
                 if verified.frame_navigations_verified > 0 {
                     tab.document_origin.clone_from(&tab.origin);
                 }
+                tab.requests
+                    .update(tab.document_origin.as_ref(), granted_caps);
                 // Invalidate stale ARIA refs from prior document!
                 tab.aria_refs.clear();
                 Ok(tab.summary())
@@ -318,7 +354,8 @@ impl BrowserSupervisor {
     }
 
     /// Check every document the tab has shown since the last check, including the current one.
-    /// Closes the tab if any of them is on an origin that is not allowed.
+    /// Closes the tab if any of them is on an origin that is not allowed, or if the page was kept
+    /// from going to one.
     async fn check_page_origin(
         &mut self,
         tab_name: &str,
@@ -338,11 +375,18 @@ impl BrowserSupervisor {
             .ok_or_else(|| BrowserError::TabNotFound {
                 tab_name: tab_name.to_owned(),
             })?;
-        let verdict = shown_urls
-            .iter()
-            .try_for_each(|url| tab.admit_document(&self.config.policy, url, granted_caps));
+        let verdict = match tab.requests.take_denied_navigation() {
+            Some(denial) => Err(denial),
+            None => shown_urls
+                .iter()
+                .try_for_each(|url| tab.admit_document(&self.config.policy, url, granted_caps)),
+        };
         match verdict {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                tab.requests
+                    .update(tab.document_origin.as_ref(), granted_caps);
+                Ok(())
+            }
             Err(denial) => Err(self.close_denied_tab(tab_name, denial).await),
         }
     }
@@ -370,14 +414,18 @@ impl BrowserSupervisor {
 
     /// Close a tab in the browser, and forget it only once its target is known to be gone.
     async fn close_managed_tab(&mut self, tab_name: &str) -> Result<(), BrowserError> {
-        let (target_id, cdp_ws_url) = {
+        let (target_id, cdp_ws_url, popups) = {
             let tab = self
                 .tabs
                 .get(tab_name)
                 .ok_or_else(|| BrowserError::TabNotFound {
                     tab_name: tab_name.to_owned(),
                 })?;
-            (tab.target_id.clone(), tab.cdp_ws_url.clone())
+            (
+                tab.target_id.clone(),
+                tab.cdp_ws_url.clone(),
+                tab.requests.popups(),
+            )
         };
         let client = if cdp_ws_url == self.config.cdp_ws_url {
             self.ensure_client(None).await?
@@ -399,6 +447,10 @@ impl BrowserSupervisor {
             }
         };
 
+        // Windows that the page opened go first: without the tab their requests are not checked.
+        for popup in &popups {
+            client.target_post_close(popup).await?;
+        }
         let refusal = match client.target_close_target(&target_id).await {
             Ok(true) => None,
             Ok(false) => Some(BrowserError::CdpProtocol {
@@ -903,6 +955,36 @@ impl BrowserSupervisor {
             }),
         }
     }
+}
+
+/// Attach to a new empty target, hold back its requests and set its size.
+async fn prepare_target(
+    client: &CdpClient,
+    target_id: &str,
+    viewport: BrowserViewport,
+    policy: &BrowserSecurityPolicy,
+    granted_caps: &[CapabilitySpec],
+) -> Result<(Option<String>, RequestGuard), BrowserError> {
+    let session_id = client.target_attach_to_target(target_id).await?;
+    client.page_enable(session_id.as_deref()).await?;
+    let requests = RequestGuard::install(
+        client,
+        target_id,
+        session_id.as_deref(),
+        policy,
+        granted_caps,
+    )
+    .await?;
+    client
+        .set_viewport_metrics(
+            session_id.as_deref(),
+            viewport.width,
+            viewport.height,
+            viewport.scale,
+            viewport.is_mobile,
+        )
+        .await?;
+    Ok((session_id, requests))
 }
 
 #[expect(

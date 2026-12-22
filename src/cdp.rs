@@ -6,11 +6,13 @@
 //! `Accessibility.getFullAXTree`, `DOM.resolveNode`, `DOM.getBoxModel`,
 //! `Input.dispatchMouseEvent`, `Input.dispatchKeyEvent`, `Runtime.evaluate`,
 //! `Page.captureScreenshot`) and streams async CDP events (`Page.frameNavigated`,
-//! `Page.loadEventFired`) with real-time `B5` redirect origin re-verification.
+//! `Page.loadEventFired`) with real-time `B5` redirect origin re-verification. The `Fetch` domain
+//! holds back every request until it is checked.
 
 mod client;
 mod document;
 mod input;
+mod interception;
 mod page;
 mod payload;
 mod target;

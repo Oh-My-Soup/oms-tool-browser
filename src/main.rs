@@ -8,13 +8,16 @@ use std::{env, process::ExitCode};
 
 use oms_contracts::ConnectionEpoch;
 use oms_sdk::{parse_connection_epoch, run_stdio_server};
-use oms_tool_browser::{BrowserMode, BrowserSecurityPolicy, BrowserToolConfig, serve_tool_stdio};
+use oms_tool_browser::{
+    BrowserMode, BrowserSecurityPolicy, BrowserToolConfig, SubresourceRule, serve_tool_stdio,
+};
 
 struct CliOptions {
     connection_epoch: ConnectionEpoch,
     cdp_ws_url: Option<String>,
     mode: BrowserMode,
     allowed_origins: Vec<String>,
+    subresource_rule: SubresourceRule,
     allow_eval: bool,
     timeout_ms: Option<u64>,
 }
@@ -28,6 +31,7 @@ where
     let mut cdp_ws_url = None;
     let mut mode = BrowserMode::Headless;
     let mut allowed_origins = Vec::new();
+    let mut subresource_rule = SubresourceRule::default();
     let mut allow_eval = false;
     let mut timeout_ms = None;
 
@@ -53,6 +57,8 @@ where
             allowed_origins.push(val);
         } else if let Some(val) = arg.strip_prefix("--allow-origin=") {
             allowed_origins.push(val.to_owned());
+        } else if arg == "--allow-public-subresources" {
+            subresource_rule = SubresourceRule::PublicOrigins;
         } else if arg == "--headless" {
             mode = BrowserMode::Headless;
         } else if arg == "--visible" {
@@ -82,6 +88,7 @@ where
         cdp_ws_url,
         mode,
         allowed_origins,
+        subresource_rule,
         allow_eval,
         timeout_ms,
     })
@@ -96,7 +103,9 @@ fn main() -> ExitCode {
         }
     };
 
-    let mut policy = BrowserSecurityPolicy::new().with_browser_eval(opts.allow_eval);
+    let mut policy = BrowserSecurityPolicy::new()
+        .with_browser_eval(opts.allow_eval)
+        .with_subresource_rule(opts.subresource_rule);
     for origin in &opts.allowed_origins {
         match policy.with_allowed_origin(origin) {
             Ok(updated) => policy = updated,
@@ -137,6 +146,7 @@ mod tests {
         assert_eq!(defaults.connection_epoch, ConnectionEpoch::initial());
         assert_eq!(defaults.mode, BrowserMode::Headless);
         assert!(!defaults.allow_eval);
+        assert_eq!(defaults.subresource_rule, SubresourceRule::GrantedOrigins);
 
         let configured = parse_cli_args(args(&[
             "oms-tool-browser",
@@ -146,6 +156,7 @@ mod tests {
             "--visible",
             "--allow-origin",
             "https://example.com",
+            "--allow-public-subresources",
             "--allow-eval",
             "--timeout-ms=5000",
         ]))
@@ -157,6 +168,7 @@ mod tests {
         );
         assert_eq!(configured.mode, BrowserMode::Visible);
         assert_eq!(configured.allowed_origins, vec!["https://example.com"]);
+        assert_eq!(configured.subresource_rule, SubresourceRule::PublicOrigins);
         assert!(configured.allow_eval);
         assert_eq!(configured.timeout_ms, Some(5000));
 
