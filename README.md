@@ -32,7 +32,7 @@ The browser prints the URL when it starts. It is also in `webSocketDebuggerUrl` 
 | `browser_evaluate` | Run JavaScript in a tab | Standalone server only |
 
 - Running JavaScript needs a separate `browser-eval` grant, which the `browser` tool does not request.
-- Page URLs must be `http` or `https` on a granted origin. Loopback, private network and cloud metadata addresses in the URL are refused, but hostnames are not resolved to check where they point.
+- Page URLs must be `http` or `https` on a granted origin. Loopback, private network and cloud metadata addresses in the URL are refused, but hostnames are not resolved to check where they point. Names that only a local network has, such as `localhost.localdomain`, `printer.local` and names without a dot, are refused too.
 - A page can also try to leave its granted origin later, through a script or a link. That request is not sent. The next page action then closes the tab and returns an error. The tool also checks the page's address before every page action and again before it returns page content. A link to another granted origin keeps working.
 - If the browser does not confirm that a tab closed, the tab stays in the `tabs` list. `close` then returns an error, and `mode` lists the tab under `tabs_not_closed`. A tab from an earlier `cdp_ws_url` counts as closed when that address refuses the connection.
 - Each call asks for access to exactly the origin it opens, or the one its tab shows, so the approval prompt shows it. `http` and `https` are different origins: use the address the site redirects to.

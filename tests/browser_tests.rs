@@ -100,6 +100,12 @@ struct MockCdpState {
     navigate_on_click: Option<String>,
     /// Answer `Target.closeTarget` with `success: false` and keep the target open.
     refuse_close: bool,
+    /// Methods that get no answer.
+    unanswered: Vec<&'static str>,
+    /// The connection ends after the answer to this method.
+    hang_up_after: Option<&'static str>,
+    /// Elements have no box, as if the page did not show them.
+    without_boxes: bool,
     /// Accept new TCP connections, but never answer the WebSocket handshake.
     ignore_new_connections: bool,
 }
@@ -387,6 +393,7 @@ impl MockCdpServer {
                                         }
                                     })
                                 }
+                                "DOM.getBoxModel" if guard.without_boxes => json!({}),
                                 "DOM.getBoxModel" => {
                                     let bid = params
                                         .get("backendNodeId")
@@ -447,6 +454,16 @@ impl MockCdpServer {
                             }
                         };
 
+                        let (is_unanswered, is_last) = {
+                            let guard = st.lock().expect("mock state lock");
+                            (
+                                guard.unanswered.contains(&method.as_str()),
+                                guard.hang_up_after == Some(method.as_str()),
+                            )
+                        };
+                        if is_unanswered {
+                            continue;
+                        }
                         for ev in pre_events {
                             if sink
                                 .send(Message::Text(ev.to_string().into()))
@@ -467,6 +484,7 @@ impl MockCdpServer {
                             .send(Message::Text(resp.to_string().into()))
                             .await
                             .is_err()
+                            || is_last
                         {
                             break;
                         }
@@ -1960,6 +1978,11 @@ fn ssrf_blocks_ipv4_private_loopback_cgnat_reserved_and_all_ipv6_embeddings_and_
         "http://api.localhost./",
         "http://service.internal/",
         "http://service.internal./",
+        "http://localhost.localdomain/",
+        "http://ip6-localhost/",
+        "http://router/",
+        "http://printer.local/",
+        "http://nas.home.arpa./",
     ];
 
     for bad in blocked_by_default {

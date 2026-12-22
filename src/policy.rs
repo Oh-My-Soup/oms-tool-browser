@@ -196,6 +196,21 @@ const BLOCKED_METADATA_HOSTS: &[&str] = &[
     "metadata.packet.net",
 ];
 
+/// Names that the hosts file of common systems gives to this computer.
+const LOOPBACK_HOSTS: &[&str] = &[
+    "ip6-localhost",
+    "ip6-loopback",
+    "localhost",
+    "localhost.localdomain",
+    "localhost4",
+    "localhost4.localdomain4",
+    "localhost6",
+    "localhost6.localdomain6",
+];
+
+/// Domains reserved for private networks (RFC 6762, RFC 8375 and `.internal`).
+const PRIVATE_DOMAINS: &[&str] = &["home.arpa", "internal", "local"];
+
 fn ipv4_from_u16_pair(hi: u16, lo: u16) -> Ipv4Addr {
     let [first, second] = hi.to_be_bytes();
     let [third, fourth] = lo.to_be_bytes();
@@ -430,14 +445,21 @@ fn check_hostname_ssrf(
         });
     }
 
-    if !allow_loopback && (host == "localhost" || host.ends_with(".localhost")) {
+    if !allow_loopback && (LOOPBACK_HOSTS.contains(&host.as_str()) || host.ends_with(".localhost"))
+    {
         return Err(BrowserError::SsrfBlocked {
             url: raw_url.to_owned(),
             reason: format!("loopback hostname `{host}` is forbidden"),
         });
     }
 
-    if !allow_private_networks && (host == "internal" || host.ends_with(".internal")) {
+    let is_in_private_domain = PRIVATE_DOMAINS.iter().any(|domain| {
+        host.strip_suffix(domain)
+            .is_some_and(|name| name.is_empty() || name.ends_with('.'))
+    });
+    // A name without a dot is looked up in the search domains of the local network.
+    let is_single_label = !host.contains(['.', ':']) && !LOOPBACK_HOSTS.contains(&host.as_str());
+    if !allow_private_networks && (is_in_private_domain || is_single_label) {
         return Err(BrowserError::SsrfBlocked {
             url: raw_url.to_owned(),
             reason: format!("internal/private hostname `{host}` is forbidden"),
