@@ -1928,6 +1928,75 @@ async fn confined_protobuf_stdio_rpc_roundtrip_over_binary() {
     }
 }
 
+#[tokio::test]
+async fn filling_a_field_replaces_all_of_its_text() {
+    let browser = MockCdpServer::start().await;
+    let (mut supervisor, _) = open_portal_tab(&browser).await;
+    supervisor
+        .snapshot_tab(None, AriaSnapshotOptions::default(), &[])
+        .await
+        .expect("snapshot");
+    supervisor.fill(None, "e2", "a.b", &[]).await.expect("fill");
+    let state = browser.state.lock().expect("mock state");
+    let pressed: Vec<(&Value, &Value, &Value)> = state
+        .key_events
+        .iter()
+        .filter(|event| event["type"] != "keyUp")
+        .map(|event| {
+            (
+                &event["commands"],
+                &event["key"],
+                &event["windowsVirtualKeyCode"],
+            )
+        })
+        .collect();
+    let none = &Value::Null;
+    assert_eq!(
+        pressed,
+        [
+            (&json!(["selectAll"]), &json!("a"), &json!(65)),
+            (none, &json!("Backspace"), &json!(8)),
+            (none, &json!("a"), &json!(65)),
+            // 46 would be the Delete key.
+            (none, &json!("."), none),
+            (none, &json!("b"), &json!(66)),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn an_element_is_scrolled_to_and_never_guessed() {
+    let browser = MockCdpServer::start().await;
+    let (mut supervisor, _) = open_portal_tab(&browser).await;
+    supervisor
+        .snapshot_tab(None, AriaSnapshotOptions::default(), &[])
+        .await
+        .expect("snapshot");
+    supervisor
+        .click(None, Some("e1"), None, &[])
+        .await
+        .expect("click");
+    let clicks = || {
+        let state = browser.state.lock().expect("mock state");
+        assert_eq!(
+            state.command_count("DOM.scrollIntoViewIfNeeded"),
+            state.command_count("DOM.getBoxModel")
+        );
+        state.mouse_events.len()
+    };
+    let before = clicks();
+    browser.state.lock().expect("mock state").without_boxes = true;
+    let error = supervisor
+        .click(None, Some("e1"), None, &[])
+        .await
+        .expect_err("the element is not shown");
+    assert!(
+        matches!(&error, BrowserError::InvalidArgument(reason) if reason.contains("not visible")),
+        "got {error:?}"
+    );
+    assert_eq!(clicks(), before);
+}
+
 #[test]
 fn ssrf_blocks_ipv4_private_loopback_cgnat_reserved_and_all_ipv6_embeddings_and_hostnames() {
     let blocked_by_default = [

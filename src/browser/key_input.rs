@@ -5,6 +5,13 @@ use crate::{
     error::BrowserError,
 };
 
+/// Windows key code of the key that types `ch`. Only letters and digits have the code of their
+/// character. For example the code of `.` belongs to the Delete key, so a page would delete text.
+fn virtual_key_code(ch: char) -> Option<u32> {
+    ch.is_ascii_alphanumeric()
+        .then(|| u32::from(ch.to_ascii_uppercase()))
+}
+
 pub(super) async fn dispatch_text_keys(
     client: &CdpClient,
     session_id: Option<&str>,
@@ -20,7 +27,7 @@ pub(super) async fn dispatch_text_keys(
                     key: Some(key_text.clone()),
                     code: None,
                     text: Some(key_text.clone()),
-                    windows_virtual_key_code: Some(ch as u32),
+                    windows_virtual_key_code: virtual_key_code(ch),
                 },
             )
             .await?;
@@ -32,7 +39,7 @@ pub(super) async fn dispatch_text_keys(
                     key: Some(key_text),
                     code: None,
                     text: None,
-                    windows_virtual_key_code: Some(ch as u32),
+                    windows_virtual_key_code: virtual_key_code(ch),
                 },
             )
             .await?;
@@ -62,33 +69,9 @@ pub(super) async fn dispatch_named_key(
         "pagedown" => ("PageDown", "PageDown", 34u32, None),
         _ => {
             let mut chars = raw_key.chars();
-            if let (Some(ch), None) = (chars.next(), chars.next()) {
-                let key_text = ch.to_string();
-                client
-                    .input_dispatch_key_event(
-                        session_id,
-                        &DispatchKeyEventParams {
-                            event_type: "keyDown".to_owned(),
-                            key: Some(key_text.clone()),
-                            code: None,
-                            text: Some(key_text.clone()),
-                            windows_virtual_key_code: Some(ch as u32),
-                        },
-                    )
-                    .await?;
-                client
-                    .input_dispatch_key_event(
-                        session_id,
-                        &DispatchKeyEventParams {
-                            event_type: "keyUp".to_owned(),
-                            key: Some(key_text.clone()),
-                            code: None,
-                            text: None,
-                            windows_virtual_key_code: Some(ch as u32),
-                        },
-                    )
-                    .await?;
-                return Ok(key_text);
+            if let (Some(_), None) = (chars.next(), chars.next()) {
+                dispatch_text_keys(client, session_id, raw_key).await?;
+                return Ok(raw_key.to_owned());
             }
             return Err(BrowserError::InvalidArgument(format!(
                 "unsupported browser key `{raw_key}`"

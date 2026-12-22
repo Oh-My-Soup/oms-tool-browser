@@ -1,5 +1,7 @@
 //! Mouse and key events.
 
+use serde_json::json;
+
 use crate::{
     cdp::{
         client::CdpClient,
@@ -67,6 +69,25 @@ impl CdpClient {
             },
         )
         .await?;
+        Ok(())
+    }
+
+    /// Select the whole content of the focused field, on every system.
+    pub(crate) async fn select_all(&self, session_id: Option<&str>) -> Result<(), BrowserError> {
+        for (event_type, commands) in [("rawKeyDown", json!(["selectAll"])), ("keyUp", json!([]))] {
+            self.send_command(
+                "Input.dispatchKeyEvent",
+                json!({
+                    "type": event_type,
+                    "key": "a",
+                    "code": "KeyA",
+                    "windowsVirtualKeyCode": 65,
+                    "commands": commands,
+                }),
+                session_id,
+            )
+            .await?;
+        }
         Ok(())
     }
 

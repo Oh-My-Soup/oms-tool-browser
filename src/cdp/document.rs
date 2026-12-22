@@ -50,6 +50,27 @@ impl CdpClient {
         })
     }
 
+    /// `DOM.scrollIntoViewIfNeeded` by `backendNodeId`, so that a click can reach the element.
+    pub(crate) async fn dom_scroll_into_view(
+        &self,
+        session_id: Option<&str>,
+        backend_node_id: i64,
+    ) -> Result<(), BrowserError> {
+        match self
+            .send_command(
+                "DOM.scrollIntoViewIfNeeded",
+                json!({ "backendNodeId": backend_node_id }),
+                session_id,
+            )
+            .await
+        {
+            // An element without a layout cannot be scrolled to. It has no box either, which the
+            // caller finds out next.
+            Ok(_) | Err(BrowserError::CdpProtocol { .. }) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
     /// `DOM.getBoxModel` by `backendNodeId` -> extracts bounding [`AriaElementBox`] from `content` or `border` quad.
     pub async fn dom_get_box_model(
         &self,

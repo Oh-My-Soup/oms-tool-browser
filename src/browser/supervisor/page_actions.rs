@@ -14,7 +14,7 @@ use crate::{
     },
     browser::{
         key_input::{dispatch_named_key, dispatch_text_keys},
-        tab::normalize_tab_name,
+        tab::{PageAccess, normalize_tab_name},
         viewport::{
             COORDINATE_SAFE_VIEWPORT_HEIGHT, COORDINATE_SAFE_VIEWPORT_WIDTH,
             validate_viewport_point,
@@ -63,68 +63,58 @@ impl BrowserSupervisor {
         Ok(compiled)
     }
 
-    /// Resolve a `[ref=eN]` handle on `tab_name` via the latest snapshot + `DOM.resolveNode` / `DOM.getBoxModel`,
-    /// returning `(AriaRefTarget, click_x, click_y)`.
+    /// Find the element of a `[ref=eN]` handle from the latest snapshot, scroll it into view and
+    /// return it with the point to click.
     async fn resolve_ref_click_point(
-        &mut self,
+        &self,
         tab_name: &str,
         raw_ref: &str,
+        access: &PageAccess,
     ) -> Result<(AriaRefTarget, f64, f64), BrowserError> {
         let canonical_ref = parse_aria_ref_selector(raw_ref).ok_or_else(|| {
             BrowserError::InvalidArgument(format!(
                 "invalid ARIA ref `{raw_ref}`; expected `e1`, `@e1`, `aria-ref=e1`, or `[ref=e1]`"
             ))
         })?;
-
-        let (target, session_id, viewport) = {
-            let tab = self
-                .tabs
-                .get(tab_name)
-                .ok_or_else(|| BrowserError::TabNotFound {
-                    tab_name: tab_name.to_owned(),
-                })?;
-            let entry = tab.aria_refs.get(&canonical_ref).cloned().ok_or_else(|| {
-                BrowserError::StaleAriaRef {
-                    aria_ref: canonical_ref.clone(),
-                }
+        let tab = self
+            .tabs
+            .get(tab_name)
+            .ok_or_else(|| BrowserError::TabNotFound {
+                tab_name: tab_name.to_owned(),
             })?;
-            (entry, tab.session_id.clone(), tab.viewport)
+        let target = tab.aria_refs.get(&canonical_ref).cloned().ok_or_else(|| {
+            BrowserError::StaleAriaRef {
+                aria_ref: canonical_ref.clone(),
+            }
+        })?;
+
+        // The box of the snapshot does not know what was scrolled since.
+        let session_id = access.session_id.as_deref();
+        let live_box = match target.backend_node_id {
+            Some(backend_id) => {
+                let _ = access
+                    .client
+                    .dom_resolve_node(session_id, backend_id)
+                    .await?;
+                access
+                    .client
+                    .dom_scroll_into_view(session_id, backend_id)
+                    .await?;
+                access
+                    .client
+                    .dom_get_box_model(session_id, backend_id)
+                    .await?
+            }
+            None => None,
         };
-
-        let client = self.ensure_client(None).await?;
-
-        // Resolve the live DOM node when backendNodeId is present (`DOM.resolveNode`).
-        if let Some(backend_id) = target.backend_node_id {
-            let _ = client
-                .dom_resolve_node(session_id.as_deref(), backend_id)
-                .await?;
-        }
-
-        // Determine click center point from cached bounds or `DOM.getBoxModel`.
-        let resolved_box = match target.bounds {
-            Some(bounds) => Some(bounds),
-            None => match target.backend_node_id {
-                Some(backend_id) => {
-                    client
-                        .dom_get_box_model(session_id.as_deref(), backend_id)
-                        .await?
-                }
-                None => None,
-            },
-        };
-
-        let (cx, cy) = match resolved_box {
-            Some(bounds) => bounds.center(),
-            // Deterministic fallback within viewport when a headless/mock server omits layout quads.
-            None => (
-                (f64::from(viewport.width) * 0.5).floor(),
-                (f64::from(viewport.height) * 0.5).floor(),
-            ),
-        };
-
-        let clamped_x = cx.clamp(0.0, f64::from(viewport.width.saturating_sub(1)));
-        let clamped_y = cy.clamp(0.0, f64::from(viewport.height.saturating_sub(1)));
-        Ok((target, clamped_x, clamped_y))
+        let bounds = live_box.or(target.bounds).ok_or_else(|| {
+            BrowserError::InvalidArgument(format!(
+                "`{canonical_ref}` is not visible, so it cannot be clicked"
+            ))
+        })?;
+        let (x, y) = bounds.center();
+        validate_viewport_point(x, y, tab.viewport)?;
+        Ok((target, x, y))
     }
 
     /// Click an element by `[ref=eN]` handle OR explicit `(x, y)` viewport coordinates.
@@ -140,7 +130,9 @@ impl BrowserSupervisor {
         match (aria_ref, coords) {
             (Some(raw_ref), _) => {
                 let access = self.begin_page_access(&tab_name, granted_caps).await?;
-                let (target, x, y) = self.resolve_ref_click_point(&tab_name, raw_ref).await?;
+                let (target, x, y) = self
+                    .resolve_ref_click_point(&tab_name, raw_ref, &access)
+                    .await?;
                 access
                     .client
                     .dispatch_left_click(access.session_id.as_deref(), x, y)
@@ -193,7 +185,9 @@ impl BrowserSupervisor {
         let tab_name = normalize_tab_name(name);
         let mut access = self.begin_page_access(&tab_name, granted_caps).await?;
         let focused_ref = if let Some(raw_ref) = aria_ref {
-            let (target, x, y) = self.resolve_ref_click_point(&tab_name, raw_ref).await?;
+            let (target, x, y) = self
+                .resolve_ref_click_point(&tab_name, raw_ref, &access)
+                .await?;
             access
                 .client
                 .dispatch_left_click(access.session_id.as_deref(), x, y)
@@ -225,9 +219,11 @@ impl BrowserSupervisor {
     ) -> Result<Value, BrowserError> {
         let tab_name = normalize_tab_name(name);
         let mut access = self.begin_page_access(&tab_name, granted_caps).await?;
-        let (target, x, y) = self.resolve_ref_click_point(&tab_name, aria_ref).await?;
+        let (target, x, y) = self
+            .resolve_ref_click_point(&tab_name, aria_ref, &access)
+            .await?;
 
-        // Focus element via left click, clear existing text via Backspace key events, then type `value`.
+        // Focus element via left click, clear existing text, then type `value`.
         access
             .client
             .dispatch_left_click(access.session_id.as_deref(), x, y)
@@ -236,14 +232,12 @@ impl BrowserSupervisor {
         self.check_page_origin(&tab_name, granted_caps, &mut access)
             .await?;
 
-        let clear_len = target
-            .value
-            .as_ref()
-            .map_or(1, |text| text.chars().count())
-            .max(1);
-        for _ in 0..clear_len {
-            dispatch_named_key(&access.client, access.session_id.as_deref(), "Backspace").await?;
-        }
+        // The click put the caret somewhere in the old text, so select all of it.
+        access
+            .client
+            .select_all(access.session_id.as_deref())
+            .await?;
+        dispatch_named_key(&access.client, access.session_id.as_deref(), "Backspace").await?;
         dispatch_text_keys(&access.client, access.session_id.as_deref(), value).await?;
 
         if let Some(tab) = self.tabs.get_mut(&tab_name) {
@@ -275,7 +269,9 @@ impl BrowserSupervisor {
         let tab_name = normalize_tab_name(name);
         let mut access = self.begin_page_access(&tab_name, granted_caps).await?;
         if let Some(raw_ref) = aria_ref {
-            let (_, x, y) = self.resolve_ref_click_point(&tab_name, raw_ref).await?;
+            let (_, x, y) = self
+                .resolve_ref_click_point(&tab_name, raw_ref, &access)
+                .await?;
             access
                 .client
                 .dispatch_left_click(access.session_id.as_deref(), x, y)
