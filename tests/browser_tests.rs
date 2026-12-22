@@ -1749,8 +1749,9 @@ async fn confined_protobuf_stdio_rpc_roundtrip_over_binary() {
         &limits,
     );
 
-    // Run inside full Linux Landlock + seccomp-BPF OS confinement when supported on this kernel!
-    let mut confined_child = if probe_confinement_support().is_ok() {
+    // Run inside OS confinement when this system supports it. The sandbox of Windows cannot reach
+    // the mock browser, because it blocks connections to the same machine.
+    let mut confined_child = if cfg!(unix) && probe_confinement_support().is_ok() {
         let policy =
             ConfinementPolicy::new(&bin, "oms-tool-browser-rpc-test").with_allow_network(true);
         Some(spawn_confined(&policy, args).expect("spawn confined oms-tool-browser"))

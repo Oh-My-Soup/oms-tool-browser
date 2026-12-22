@@ -8,7 +8,23 @@ Browser tool for [OMS](https://github.com/Oh-My-Soup/oms-next). It drives an alr
 oms-next module enable browser --apply
 ```
 
-The tool does not launch a browser. Start a Chromium-based browser with remote debugging enabled, then set `OMS_BROWSER_CDP_URL` to its WebSocket debugger URL. `oms-next` skips the tool if the variable is unset.
+The tool works on Linux, macOS and Windows. It does not look for a browser or launch one. Start a Chromium-based browser with remote debugging enabled, then set `OMS_BROWSER_CDP_URL` to its WebSocket debugger URL. `oms-next` skips the tool if the variable is unset.
+
+Chrome allows remote debugging only with a profile folder of its own. This starts it with one:
+
+```bash
+# Linux
+google-chrome --remote-debugging-port=9222 --user-data-dir="$HOME/.local/share/oms-chrome"
+# macOS
+"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --remote-debugging-port=9222 --user-data-dir="$HOME/.local/share/oms-chrome"
+```
+
+```powershell
+# Windows
+& "$env:ProgramFiles\Google\Chrome\Application\chrome.exe" --remote-debugging-port=9222 --user-data-dir="$env:LOCALAPPDATA\oms-chrome"
+```
+
+The browser prints the URL when it starts. It is also in `webSocketDebuggerUrl` at `http://127.0.0.1:9222/json/version`.
 
 | Tool | Actions | Available in |
 | --- | --- | --- |
