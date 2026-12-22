@@ -12,7 +12,7 @@ use std::{
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc, oneshot};
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::{Message, protocol::WebSocketConfig};
 
 use crate::{cdp::payload::CdpEvent, error::BrowserError};
 
@@ -21,7 +21,15 @@ use crate::{cdp::payload::CdpEvent, error::BrowserError};
 pub(super) type PendingMap = Option<HashMap<u64, oneshot::Sender<Result<Value, BrowserError>>>>;
 
 /// Where the events that hold back requests go, by the CDP session they come from.
-type GuardRoutes = HashMap<Option<String>, mpsc::UnboundedSender<CdpEvent>>;
+type GuardRoutes = HashMap<Option<String>, mpsc::Sender<CdpEvent>>;
+
+/// Guard events of one tab that may wait for an answer. A page chooses how many requests it makes,
+/// so there must be a limit. Pages stay far below it.
+const MAX_WAITING_GUARD_EVENTS: usize = 4096;
+
+/// Largest reply of the browser. It sends a reply in one frame, and the accessibility tree of a
+/// long page or a screenshot can exceed the 16 MiB that the WebSocket library allows for one.
+const MAX_REPLY_BYTES: usize = 64 * 1024 * 1024;
 
 /// Multiplexed async CDP WebSocket client.
 #[derive(Clone)]
@@ -51,18 +59,21 @@ impl std::fmt::Debug for CdpClient {
 impl CdpClient {
     /// Connect asynchronously to a CDP WebSocket endpoint (`ws://...` or `wss://...`).
     pub async fn connect(ws_url: &str, command_timeout: Duration) -> Result<Self, BrowserError> {
-        let (ws_stream, _) =
-            tokio::time::timeout(command_timeout, tokio_tungstenite::connect_async(ws_url))
-                .await
-                .map_err(|_| BrowserError::ConnectTimeout {
-                    ws_url: ws_url.to_owned(),
-                    timeout_ms: u64::try_from(command_timeout.as_millis()).unwrap_or(u64::MAX),
-                })?
-                .map_err(|error| {
-                    BrowserError::CdpTransport(format!(
-                        "failed to connect CDP WebSocket `{ws_url}`: {error}"
-                    ))
-                })?;
+        let config = WebSocketConfig::default()
+            .max_message_size(Some(MAX_REPLY_BYTES))
+            .max_frame_size(Some(MAX_REPLY_BYTES));
+        let connecting = tokio_tungstenite::connect_async_with_config(ws_url, Some(config), false);
+        let (ws_stream, _) = tokio::time::timeout(command_timeout, connecting)
+            .await
+            .map_err(|_| BrowserError::ConnectTimeout {
+                ws_url: ws_url.to_owned(),
+                timeout_ms: u64::try_from(command_timeout.as_millis()).unwrap_or(u64::MAX),
+            })?
+            .map_err(|error| {
+                BrowserError::CdpTransport(format!(
+                    "failed to connect CDP WebSocket `{ws_url}`: {error}"
+                ))
+            })?;
 
         let (mut ws_sink, mut ws_reader) = ws_stream.split();
         let (outbound_tx, mut outbound_rx) = mpsc::channel::<Message>(256);
@@ -70,8 +81,11 @@ impl CdpClient {
         let pending: Arc<Mutex<PendingMap>> = Arc::new(Mutex::new(Some(HashMap::new())));
         let guard_routes: Arc<Mutex<GuardRoutes>> = Arc::default();
 
-        // Writer task
+        // Writer task. It ends when the last clone of the client is dropped, and then the reader
+        // ends too, so that the connection is closed.
+        let (writer_ended_tx, mut writer_ended) = oneshot::channel::<()>();
         tokio::spawn(async move {
+            let _writer_ended_tx = writer_ended_tx;
             while let Some(msg) = outbound_rx.recv().await {
                 if ws_sink.send(msg).await.is_err() {
                     break;
@@ -88,9 +102,16 @@ impl CdpClient {
         let pending_reader = Arc::clone(&pending);
         let events_reader = events_tx.clone();
         let guard_reader = Arc::clone(&guard_routes);
-        let pong_tx = outbound_tx.clone();
+        let pong_tx = outbound_tx.downgrade();
         tokio::spawn(async move {
-            while let Some(frame_res) = ws_reader.next().await {
+            loop {
+                let frame_res = tokio::select! {
+                    frame_res = ws_reader.next() => frame_res,
+                    _ = &mut writer_ended => None,
+                };
+                let Some(frame_res) = frame_res else {
+                    break;
+                };
                 match frame_res {
                     Ok(Message::Text(txt)) => {
                         handle_incoming_json(
@@ -111,11 +132,13 @@ impl CdpClient {
                         }
                     }
                     Ok(Message::Ping(payload)) => {
-                        #[expect(
-                            clippy::let_underscore_must_use,
-                            reason = "best-effort pong; a full or closed writer queue is left to the reader and writer tasks"
-                        )]
-                        let _ = pong_tx.try_send(Message::Pong(payload));
+                        if let Some(pong_tx) = pong_tx.upgrade() {
+                            #[expect(
+                                clippy::let_underscore_must_use,
+                                reason = "best-effort pong; a full or closed writer queue is left to the reader and writer tasks"
+                            )]
+                            let _ = pong_tx.try_send(Message::Pong(payload));
+                        }
                     }
                     Ok(Message::Close(_)) | Err(_) => {
                         break;
@@ -172,12 +195,13 @@ impl CdpClient {
     /// Receive every event of `session_id` that holds back a request or announces a new session.
     ///
     /// Unlike [`Self::subscribe_events`] this drops nothing: a request whose event got lost would
-    /// stay paused forever. These events no longer reach the other subscribers.
+    /// stay paused forever. The receiver ends instead if more than [`MAX_WAITING_GUARD_EVENTS`]
+    /// wait in it. These events no longer reach the other subscribers.
     pub(crate) fn route_guard_events(
         &self,
         session_id: Option<&str>,
-    ) -> Result<mpsc::UnboundedReceiver<CdpEvent>, BrowserError> {
-        let (tx, rx) = mpsc::unbounded_channel();
+    ) -> Result<mpsc::Receiver<CdpEvent>, BrowserError> {
+        let (tx, rx) = mpsc::channel(MAX_WAITING_GUARD_EVENTS);
         let mut routes = self.lock_guard_routes()?;
         // Guards of closed tabs are gone, but the browser no longer mentions their sessions.
         routes.retain(|_, route| !route.is_closed());
@@ -224,6 +248,20 @@ impl CdpClient {
         self.outbound_tx.send(command).await.map_err(|_| {
             BrowserError::ConnectionLost(format!("CDP WebSocket closed while sending `{method}`"))
         })
+    }
+
+    /// Close a target without waiting, also where nothing can wait. Does nothing if the connection
+    /// is closed or busy.
+    pub(crate) fn try_close_target(&self, target_id: &str) {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let params = json!({ "targetId": target_id });
+        if let Ok(command) = encode_command(id, "Target.closeTarget", &params, None) {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort cleanup of an empty tab"
+            )]
+            let _ = self.outbound_tx.try_send(command);
+        }
     }
 
     fn stop_waiting(&self, id: u64) {
@@ -361,16 +399,15 @@ fn handle_incoming_json(
             method,
             "Fetch.requestPaused" | "Target.attachedToTarget" | "Target.detachedFromTarget"
         ) {
-            let route = guard_routes
-                .lock()
-                .ok()
-                .and_then(|routes| routes.get(&event.session_id).cloned());
-            if let Some(route) = route {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "sending fails only when the guard ended together with its tab"
-                )]
-                let _ = route.send(event);
+            let Ok(mut routes) = guard_routes.lock() else {
+                return;
+            };
+            if let Some(route) = routes.get(&event.session_id).cloned() {
+                if route.try_send(event).is_err() {
+                    // The guard has ended, or cannot keep up and must end. The requests that it
+                    // does not answer are never sent.
+                    routes.retain(|_, other| !other.same_channel(&route));
+                }
                 return;
             }
         }

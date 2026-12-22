@@ -96,8 +96,9 @@ impl BrowserSupervisor {
         &mut self,
         override_ws_url: Option<&str>,
     ) -> Result<CdpClient, BrowserError> {
-        let target_ws = match override_ws_url {
-            Some(custom) if custom != self.config.cdp_ws_url => {
+        let new_ws_url = override_ws_url.filter(|custom| *custom != self.config.cdp_ws_url);
+        match new_ws_url {
+            Some(custom) => {
                 if !self.config.allow_loopback_relay_override || !is_loopback_relay_url(custom) {
                     return Err(BrowserError::SsrfBlocked {
                         url: custom.to_owned(),
@@ -105,22 +106,23 @@ impl BrowserSupervisor {
                             .to_owned(),
                     });
                 }
-                self.client = None;
-                custom.clone_into(&mut self.config.cdp_ws_url);
-                custom
             }
-            _ => self.config.cdp_ws_url.as_str(),
-        };
-
-        if let Some(existing) = self.client.as_ref().filter(|client| !client.is_closed()) {
-            return Ok(existing.clone());
+            None => {
+                if let Some(existing) = self.client.as_ref().filter(|client| !client.is_closed()) {
+                    return Ok(existing.clone());
+                }
+            }
         }
 
         let client = CdpClient::connect(
-            target_ws,
+            new_ws_url.unwrap_or(&self.config.cdp_ws_url),
             Duration::from_millis(self.config.command_timeout_ms),
         )
         .await?;
+        // Only now, so that a wrong address does not replace a connection that works.
+        if let Some(ws_url) = new_ws_url {
+            ws_url.clone_into(&mut self.config.cdp_ws_url);
+        }
         self.client = Some(client.clone());
         Ok(client)
     }
@@ -162,26 +164,19 @@ impl BrowserSupervisor {
             })?;
         }
 
-        let target_id = client.target_create_target("about:blank").await?;
-        let prepared = prepare_target(
+        let new_target = NewTarget {
+            target_id: Some(client.target_create_target("about:blank").await?),
+            client: &client,
+        };
+        let (session_id, requests) = prepare_target(
             &client,
-            &target_id,
+            new_target.target_id.as_deref().unwrap_or_default(),
             safe_viewport,
             &self.config.policy,
             granted_caps,
         )
-        .await;
-        let (session_id, requests) = match prepared {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "best-effort cleanup of an empty tab; the error above is the one to report"
-                )]
-                let _ = client.target_post_close(&target_id).await;
-                return Err(error);
-            }
-        };
+        .await?;
+        let target_id = new_target.keep();
 
         let tab = ManagedTab {
             name: tab_name.clone(),
@@ -227,17 +222,14 @@ impl BrowserSupervisor {
             .policy
             .authorize_initial_navigation(url, granted_caps)?;
 
-        if !self.tabs.contains_key(&tab_name) {
-            return Err(BrowserError::TabNotFound { tab_name });
-        }
-        let client = self.ensure_client(None).await?;
-        let (target_id, session_id) = {
+        let (client, target_id, session_id) = {
             let tab = self
                 .tabs
                 .get_mut(&tab_name)
                 .ok_or_else(|| BrowserError::TabNotFound {
                     tab_name: tab_name.clone(),
                 })?;
+            let client = tab.requests.client()?;
             // Set before navigating: the page can still arrive after the wait below gave up.
             tab.navigation_origin.clone_from(&init_origin);
             tab.redirect_policy.clone_from(&redir_policy);
@@ -245,7 +237,9 @@ impl BrowserSupervisor {
                 .update(tab.document_origin.as_ref(), granted_caps);
             // This navigation replaces whatever the page tried before.
             tab.requests.take_denied_navigation();
-            (tab.target_id.clone(), tab.session_id.clone())
+            // The handles belong to the document that this navigation replaces.
+            tab.aria_refs.clear();
+            (client, tab.target_id.clone(), tab.session_id.clone())
         };
 
         // 2. Navigate. The request guard of the tab stops a denied redirect before it is sent, and
@@ -290,8 +284,6 @@ impl BrowserSupervisor {
                 }
                 tab.requests
                     .update(tab.document_origin.as_ref(), granted_caps);
-                // Invalidate stale ARIA refs from prior document!
-                tab.aria_refs.clear();
                 Ok(tab.summary())
             }
             Err(err @ BrowserError::RedirectOriginDenied { .. }) => {
@@ -310,19 +302,17 @@ impl BrowserSupervisor {
         tab_name: &str,
         granted_caps: &[CapabilitySpec],
     ) -> Result<PageAccess, BrowserError> {
-        let session_id = self
+        let tab = self
             .tabs
             .get(tab_name)
             .ok_or_else(|| BrowserError::TabNotFound {
                 tab_name: tab_name.to_owned(),
-            })?
-            .session_id
-            .clone();
-        let client = self.ensure_client(None).await?;
+            })?;
+        let client = tab.requests.client()?;
         let mut access = PageAccess {
             events: client.subscribe_events(),
             client,
-            session_id,
+            session_id: tab.session_id.clone(),
         };
         self.check_page_origin(tab_name, granted_caps, &mut access)
             .await?;
@@ -543,6 +533,26 @@ impl BrowserSupervisor {
                 tab_names: vec![tab_name],
                 reason: error.to_string(),
             }),
+        }
+    }
+}
+
+/// A target that no managed tab owns yet. It is closed if opening the tab fails or is cancelled.
+struct NewTarget<'client> {
+    client: &'client CdpClient,
+    target_id: Option<String>,
+}
+
+impl NewTarget<'_> {
+    fn keep(mut self) -> String {
+        self.target_id.take().unwrap_or_default()
+    }
+}
+
+impl Drop for NewTarget<'_> {
+    fn drop(&mut self) {
+        if let Some(target_id) = &self.target_id {
+            self.client.try_close_target(target_id);
         }
     }
 }

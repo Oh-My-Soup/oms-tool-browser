@@ -25,9 +25,9 @@ use oms_tool_browser::{
     AriaElementBox, AriaSnapshotOptions, BROWSER_EVAL_CAPABILITY_HANDLE, BROWSER_EVALUATE_TOOL_ID,
     BROWSER_NAV_CAPABILITY_HANDLE, BROWSER_TOOL_ID, BrowserActionKind, BrowserError,
     BrowserSecurityPolicy, BrowserSupervisor, BrowserTool, BrowserToolConfig,
-    COORDINATE_SAFE_VIEWPORT_HEIGHT, COORDINATE_SAFE_VIEWPORT_WIDTH, MODULE_ID, RawCdpAxNode,
-    RawCdpAxValue, classify_browser_action, compile_aria_snapshot, module_manifest_toml,
-    parse_aria_ref_selector,
+    COORDINATE_SAFE_VIEWPORT_HEIGHT, COORDINATE_SAFE_VIEWPORT_WIDTH, CdpClient, MODULE_ID,
+    RawCdpAxNode, RawCdpAxValue, classify_browser_action, compile_aria_snapshot,
+    module_manifest_toml, parse_aria_ref_selector,
 };
 use oms_wire::{WireDeadlines, WireLimits};
 use serde_json::{Value, json};
@@ -1339,17 +1339,16 @@ async fn tab_of_the_current_browser_stays_tracked_when_connecting_fails() {
     let (mut supervisor, _) = open_portal_tab(&browser).await;
     browser.stop_listening().await;
     unreachable.stop_listening().await;
-    // Switching away and back drops the live connection. The first browser is current again.
-    for ws_url in [&unreachable.ws_url, &browser.ws_url] {
-        let error = supervisor
-            .open_tab(Some("probe"), None, None, Some(ws_url), &[])
-            .await
-            .expect_err("nothing is listening");
-        assert!(
-            matches!(error, BrowserError::CdpTransport(_)),
-            "got {error:?}"
-        );
-    }
+    browser.state.lock().expect("mock state").hang_up_after = Some("Target.getTargets");
+    supervisor.list_tabs().await.expect("list_tabs");
+    let error = supervisor
+        .open_tab(Some("probe"), None, None, Some(&unreachable.ws_url), &[])
+        .await
+        .expect_err("nothing is listening");
+    assert!(
+        matches!(error, BrowserError::CdpTransport(_)),
+        "got {error:?}"
+    );
 
     let error = supervisor
         .close_tab(Some("main"), false)
@@ -1929,6 +1928,116 @@ async fn confined_protobuf_stdio_rpc_roundtrip_over_binary() {
 }
 
 #[tokio::test]
+async fn a_wrong_browser_address_does_not_replace_the_current_connection() {
+    let browser = MockCdpServer::start().await;
+    let mut unreachable = MockCdpServer::start().await;
+    unreachable.stop_listening().await;
+    let (mut supervisor, _) = open_portal_tab(&browser).await;
+    supervisor
+        .open_tab(Some("probe"), None, None, Some(&unreachable.ws_url), &[])
+        .await
+        .expect_err("nothing is listening");
+    supervisor
+        .open_tab(Some("next"), None, None, None, &[])
+        .await
+        .expect("the first browser still answers");
+    supervisor
+        .snapshot_tab(None, AriaSnapshotOptions::default(), &[])
+        .await
+        .expect("its tab still works");
+}
+
+#[tokio::test]
+async fn a_tab_is_used_in_the_browser_that_it_belongs_to() {
+    let old_browser = MockCdpServer::start().await;
+    let new_browser = MockCdpServer::start().await;
+    let (mut supervisor, _) = open_portal_tab(&old_browser).await;
+    supervisor
+        .open_tab(Some("new"), None, None, Some(&new_browser.ws_url), &[])
+        .await
+        .expect("open tab in the new browser");
+    supervisor
+        .press_key(None, None, "Enter", &[])
+        .await
+        .expect("the old browser is still connected");
+    let keys = |browser: &MockCdpServer| {
+        let state = browser.state.lock().expect("mock state");
+        state.key_events.len()
+    };
+    assert_eq!((keys(&old_browser), keys(&new_browser)), (2, 0));
+}
+
+#[tokio::test]
+async fn a_tab_is_not_used_after_the_connection_that_checks_it_has_ended() {
+    let browser = MockCdpServer::start().await;
+    let (mut supervisor, _) = open_portal_tab(&browser).await;
+    browser.state.lock().expect("mock state").hang_up_after = Some("Target.getTargets");
+    supervisor.list_tabs().await.expect("list_tabs");
+    // The browser accepts new connections, but no request guard is on them.
+    let reconnect = async {
+        // The client notices the end of the old connection a little later.
+        while supervisor
+            .open_tab(Some("other"), None, None, None, &[])
+            .await
+            .is_err()
+        {}
+    };
+    tokio::time::timeout(Duration::from_secs(20), reconnect)
+        .await
+        .expect("reconnect");
+    let navigations = || {
+        let state = browser.state.lock().expect("mock state");
+        state.command_count("Page.navigate")
+    };
+    let before = navigations();
+    let error = supervisor
+        .navigate_tab(None, "https://portal.example.com/next", &[])
+        .await
+        .expect_err("nobody would check the requests");
+    assert!(
+        matches!(&error, BrowserError::CdpTransport(reason) if reason.contains("open it again")),
+        "got {error:?}"
+    );
+    assert_eq!(navigations(), before);
+}
+
+#[tokio::test]
+async fn a_browser_that_ends_while_a_page_loads_is_reported() {
+    let browser = MockCdpServer::start().await;
+    let (mut supervisor, _) = open_portal_tab(&browser).await;
+    browser.state.lock().expect("mock state").hang_up_after = Some("Page.navigate");
+    let error = supervisor
+        .navigate_tab(None, "https://portal.example.com/next", &[])
+        .await
+        .expect_err("the page never arrived");
+    assert!(
+        matches!(error, BrowserError::ConnectionLost(_)),
+        "got {error:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_dropped_client_closes_its_connection() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let ws_url = format!("ws://{}", listener.local_addr().expect("local address"));
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.expect("accept");
+        let mut ws = tokio_tungstenite::accept_async(tcp)
+            .await
+            .expect("handshake");
+        while let Some(Ok(_)) = ws.next().await {}
+    });
+    let client = CdpClient::connect(&ws_url, Duration::from_secs(5))
+        .await
+        .expect("connect");
+    drop(client);
+    tokio::time::timeout(Duration::from_secs(10), server)
+        .await
+        .expect("the connection must end")
+        .expect("the server saw the end");
+}
+
+#[tokio::test]
 async fn filling_a_field_replaces_all_of_its_text() {
     let browser = MockCdpServer::start().await;
     let (mut supervisor, _) = open_portal_tab(&browser).await;
@@ -1995,6 +2104,78 @@ async fn an_element_is_scrolled_to_and_never_guessed() {
         "got {error:?}"
     );
     assert_eq!(clicks(), before);
+}
+
+#[tokio::test]
+async fn a_page_that_floods_the_request_guard_loses_its_tab() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let ws_url = format!("ws://{}", listener.local_addr().expect("local address"));
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.expect("accept");
+        let mut ws = tokio_tungstenite::accept_async(tcp)
+            .await
+            .expect("handshake");
+        while let Some(Ok(message)) = ws.next().await {
+            let Message::Text(text) = message else {
+                continue;
+            };
+            let command: Value = serde_json::from_str(&text).expect("JSON");
+            // The guard waits for the answer of this worker while the requests pile up.
+            if command["sessionId"] == "worker" {
+                continue;
+            }
+            let result = match command["method"].as_str().expect("method") {
+                "Target.createTarget" => json!({ "targetId": "tab" }),
+                "Target.attachToTarget" => json!({ "sessionId": "tab" }),
+                "Page.getFrameTree" => {
+                    json!({ "frameTree": { "frame": { "id": "main", "url": "about:blank" } } })
+                }
+                _ => json!({}),
+            };
+            let mut messages = vec![json!({ "id": command["id"], "result": result })];
+            if command["method"] == "Emulation.setDeviceMetricsOverride" {
+                messages.push(json!({
+                    "method": "Target.attachedToTarget",
+                    "sessionId": "tab",
+                    "params": { "sessionId": "worker", "targetInfo": { "type": "worker" } },
+                }));
+                messages.extend((0..5_000).map(|id| {
+                    json!({
+                        "method": "Fetch.requestPaused",
+                        "sessionId": "tab",
+                        "params": { "requestId": id.to_string(), "request": { "url": "data:," } },
+                    })
+                }));
+            }
+            for message in messages {
+                if ws
+                    .send(Message::Text(message.to_string().into()))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        }
+    });
+    let mut supervisor =
+        BrowserSupervisor::new(BrowserToolConfig::new(&ws_url).with_command_timeout_ms(500));
+    supervisor
+        .open_tab(None, None, None, None, &[])
+        .await
+        .expect("open");
+    let reason = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let pressed = supervisor.press_key(None, None, "Enter", &[]).await;
+            if let Err(BrowserError::CdpTransport(reason)) = pressed {
+                break reason;
+            }
+        }
+    })
+    .await
+    .expect("the tab must become unusable");
+    assert!(reason.contains("too many at once"), "{reason}");
+    server.abort();
 }
 
 #[test]

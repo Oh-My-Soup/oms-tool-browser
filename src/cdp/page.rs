@@ -234,6 +234,11 @@ impl CdpClient {
             }
         }
 
+        if !load_event_fired && self.is_closed() {
+            return Err(BrowserError::ConnectionLost(
+                "the CDP WebSocket was closed while the page loaded".to_owned(),
+            ));
+        }
         Ok(VerifiedNavigation {
             frame_id,
             final_url,

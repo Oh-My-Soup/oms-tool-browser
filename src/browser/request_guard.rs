@@ -11,7 +11,7 @@ use std::{
 
 use oms_contracts::{CapabilitySpec, RedirectPolicy};
 use serde_json::Value;
-use tokio::{sync::mpsc::UnboundedReceiver, task::JoinHandle};
+use tokio::{sync::mpsc::Receiver, task::JoinHandle};
 
 use crate::{
     cdp::{CdpClient, CdpEvent},
@@ -172,6 +172,7 @@ impl RequestRules {
 /// Holds back the requests of one tab. Dropping it leaves later requests unanswered, so the
 /// browser does not send them while it is connected.
 pub(super) struct RequestGuard {
+    client: CdpClient,
     rules: Arc<Mutex<RequestRules>>,
     task: JoinHandle<()>,
 }
@@ -202,6 +203,7 @@ impl RequestGuard {
         }));
         let events = client.route_guard_events(session_id)?;
         let guard = Self {
+            client: client.clone(),
             task: tokio::spawn(answer_events(client.clone(), events, Arc::clone(&rules))),
             rules,
         };
@@ -217,6 +219,18 @@ impl RequestGuard {
                 other => other,
             })?;
         Ok(guard)
+    }
+
+    /// The connection that checks the requests of the tab. Whatever is done in the tab must go
+    /// through it: on another connection nobody would check what the page requests then.
+    pub(super) fn client(&self) -> Result<CdpClient, BrowserError> {
+        if self.client.is_closed() || self.task.is_finished() {
+            return Err(BrowserError::CdpTransport(
+                "the requests of this tab are no longer checked, because the connection to the browser ended or the page sent too many at once. Close the tab or open it again"
+                    .to_owned(),
+            ));
+        }
+        Ok(self.client.clone())
     }
 
     /// Check requests from now on for an operation with `granted_caps` on a tab that shows
@@ -263,10 +277,10 @@ async fn hold_back_requests(
     client.target_set_auto_attach(session_id).await
 }
 
-/// Answer the events of one tab until its connection closes.
+/// Answer the events of one tab until its connection closes or too many of them wait.
 async fn answer_events(
     client: CdpClient,
-    mut events: UnboundedReceiver<CdpEvent>,
+    mut events: Receiver<CdpEvent>,
     rules: Arc<Mutex<RequestRules>>,
 ) {
     while let Some(event) = events.recv().await {
@@ -334,7 +348,9 @@ async fn admit_child(
     let (target_id, target_type) = (target_text("targetId"), target_text("type"));
     if target_type == "page" {
         if let Ok(mut rules) = rules.lock() {
-            rules.popups.push(target_id.to_owned());
+            if !rules.popups.iter().any(|popup| popup == target_id) {
+                rules.popups.push(target_id.to_owned());
+            }
         }
     }
 
