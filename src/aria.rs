@@ -15,6 +15,10 @@ pub(crate) const MAX_PAGE_TEXT_BYTES: usize = 128 * 1024;
 /// each level needs a call on the stack.
 const MAX_TREE_DEPTH: usize = 256;
 
+/// Most elements of a page that a snapshot reads, and so the most handles that a tab keeps. The
+/// text of a result is full long before that.
+pub(crate) const MAX_TREE_NODES: usize = 50_000;
+
 /// Interactive ARIA roles that receive deterministic `[ref=eN]` handles (parity with upstream `INTERACTIVE_ROLES`).
 pub const INTERACTIVE_ARIA_ROLES: &[&str] = &[
     "button",
@@ -437,6 +441,10 @@ pub fn compile_aria_snapshot(
         };
     }
 
+    // The browser lists an element before its children, so the first ones form a tree.
+    let is_too_large = raw_nodes.len() > MAX_TREE_NODES;
+    let raw_nodes = raw_nodes.get(..MAX_TREE_NODES).unwrap_or(raw_nodes);
+
     let mut by_id: HashMap<&str, &RawCdpAxNode> = HashMap::with_capacity(raw_nodes.len());
     let mut children_map: HashMap<&str, Vec<&str>> = HashMap::with_capacity(raw_nodes.len());
     let mut has_parent: HashSet<&str> = HashSet::with_capacity(raw_nodes.len());
@@ -503,7 +511,14 @@ pub fn compile_aria_snapshot(
             format!("{aria_tree}\n[elements nested deeper than {MAX_TREE_DEPTH} levels left out]");
     }
 
-    let readable_summary = build_readable_summary(&roots);
+    let mut readable_summary = build_readable_summary(&roots);
+    if is_too_large {
+        for text in [&mut aria_tree, &mut readable_summary] {
+            *text = format!(
+                "{text}\n[the page has more than {MAX_TREE_NODES} elements, the rest is left out]"
+            );
+        }
+    }
     let interactive_count = ctx.refs.len();
 
     CompiledAriaSnapshot {
@@ -726,18 +741,34 @@ mod tests {
     #[test]
     fn elements_that_a_script_nested_without_end_are_left_out() {
         for ignored in [false, true] {
-            let mut nodes: Vec<_> = (0..100_000)
+            let mut nodes: Vec<_> = (0..40_000)
                 .map(|id: usize| RawCdpAxNode {
                     ignored,
                     ..node(id, id.checked_sub(1), "generic", "")
                 })
                 .collect();
-            nodes.push(node(100_000, Some(0), "button", "Save"));
+            nodes.push(node(40_000, Some(0), "button", "Save"));
             let snapshot = compile_aria_snapshot(&nodes, AriaSnapshotOptions::default());
             assert!(snapshot.node_count <= MAX_TREE_DEPTH + 1);
             assert_eq!(snapshot.interactive_count, 1);
             assert!(snapshot.aria_tree.contains("nested deeper than 256 levels"));
         }
+    }
+
+    #[test]
+    fn a_wide_page_with_too_many_elements_is_cut_with_a_note() {
+        let mut nodes = vec![node(0, None, "document", "Wide")];
+        nodes.extend((1..=200_000).map(|id| node(id, Some(0), "button", "")));
+        let snapshot = compile_aria_snapshot(&nodes, AriaSnapshotOptions::default());
+        assert_eq!(snapshot.node_count, MAX_TREE_NODES);
+        assert_eq!(snapshot.refs.len(), MAX_TREE_NODES - 1);
+        for text in [&snapshot.aria_tree, &snapshot.readable_summary] {
+            assert!(text.contains("more than 50000 elements"));
+        }
+
+        nodes.truncate(MAX_TREE_NODES);
+        let snapshot = compile_aria_snapshot(&nodes, AriaSnapshotOptions::default());
+        assert!(!snapshot.aria_tree.contains("elements, the rest"));
     }
 
     #[test]

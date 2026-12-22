@@ -3,7 +3,7 @@
 use serde_json::{Value, json};
 
 use crate::{
-    aria::{AriaElementBox, RawCdpAxNode},
+    aria::{AriaElementBox, MAX_TREE_NODES, RawCdpAxNode},
     cdp::{
         client::CdpClient,
         payload::{CdpEvalResult, CdpRemoteObject},
@@ -13,17 +13,21 @@ use crate::{
 
 impl CdpClient {
     /// `Accessibility.getFullAXTree` -> returns flat vector of [`RawCdpAxNode`]s.
+    ///
+    /// Returns at most one node more than a snapshot reads, which shows that some are missing.
     pub async fn accessibility_get_full_ax_tree(
         &self,
         session_id: Option<&str>,
     ) -> Result<Vec<RawCdpAxNode>, BrowserError> {
-        let res = self
+        let mut res = self
             .send_command("Accessibility.getFullAXTree", json!({}), session_id)
             .await?;
-        let nodes_val = res
-            .get("nodes")
-            .cloned()
-            .unwrap_or_else(|| Value::Array(Vec::new()));
+        let mut nodes_val = res
+            .get_mut("nodes")
+            .map_or_else(|| Value::Array(Vec::new()), Value::take);
+        if let Value::Array(nodes) = &mut nodes_val {
+            nodes.truncate(MAX_TREE_NODES.saturating_add(1));
+        }
         serde_json::from_value(nodes_val).map_err(|error| BrowserError::CdpProtocol {
             code: None,
             message: format!("malformed Accessibility.getFullAXTree payload: {error}"),

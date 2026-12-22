@@ -40,7 +40,7 @@ The browser prints the URL when it starts. It is also in `webSocketDebuggerUrl` 
 - If the connection to the browser breaks or an action does not end in time, the call reports that the outcome is unknown.
 - A tab only works over the connection that checks its requests. If that connection breaks, open the tab again.
 - `fill` replaces the whole text of a field. An element is scrolled into view before it is clicked, and one that is not visible is refused.
-- Screenshots and viewports are capped at 1280x896 and a scale of 4. A snapshot carries at most 128 KiB of page text and 128 KiB of the element tree, and says what is missing.
+- Screenshots and viewports are capped at 1280x896 and a scale of 4. A snapshot reads at most 50,000 elements and carries at most 128 KiB of page text and 128 KiB of the element tree, and says what is missing.
 
 The standalone `oms-tool-browser` server speaks RPC over stdio. It takes `--cdp-ws-url` (default `ws://127.0.0.1:9222/devtools/browser`), `--allow-origin`, `--allow-public-subresources`, `--allow-eval` and `--timeout-ms`. `--allow-origin` and `--allow-eval` apply only to calls that carry no capability grants.
 
