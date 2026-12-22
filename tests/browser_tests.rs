@@ -9,7 +9,6 @@ use std::{
     time::Duration,
 };
 
-use async_trait::async_trait;
 use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
 use oms_confinement::{ConfinementPolicy, probe_confinement_support, spawn_confined};
@@ -19,9 +18,8 @@ use oms_contracts::{
     ResourceHandleId, SchedulingClass, SessionId, ToolInvocation, TrustClass, TurnId,
 };
 use oms_sdk::{
-    CancelSignal, HostCapProxy, HostFsListRequest, HostFsListResponse, HostFsReadRequest,
-    HostFsReadResponse, ProgressReporter, RpcToolClient, SdkError, Tool, ToolExecutionContext,
-    default_handshake_info,
+    CancelSignal, DenyAllHostCapProxy, ProgressReporter, RpcToolClient, SdkError, Tool,
+    ToolExecutionContext, default_handshake_info,
 };
 use oms_tool_browser::{
     AriaElementBox, AriaSnapshotOptions, BROWSER_EVAL_CAPABILITY_HANDLE, BROWSER_EVALUATE_TOOL_ID,
@@ -36,22 +34,9 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
 
-struct NoopHostProxy;
-
-#[async_trait]
-impl HostCapProxy for NoopHostProxy {
-    async fn fs_read(&self, _req: HostFsReadRequest) -> Result<HostFsReadResponse, SdkError> {
-        Err(SdkError::CapabilityDenied("unused in browser test".into()))
-    }
-
-    async fn fs_list(&self, _req: HostFsListRequest) -> Result<HostFsListResponse, SdkError> {
-        Err(SdkError::CapabilityDenied("unused in browser test".into()))
-    }
-}
-
 fn make_ctx(call_id: u64) -> ToolExecutionContext {
     ToolExecutionContext {
-        host_caps: Arc::new(NoopHostProxy),
+        host_caps: Arc::new(DenyAllHostCapProxy::new("unused in browser test")),
         progress: ProgressReporter::noop(LogicalCallId::new(call_id)),
         cancel: CancelSignal::never(),
     }
@@ -1793,7 +1778,7 @@ async fn confined_protobuf_stdio_rpc_roundtrip_over_binary() {
             child.take_stdin().expect("stdin"),
             ConnectionEpoch::new(7),
             host_info,
-            Arc::new(NoopHostProxy),
+            Arc::new(DenyAllHostCapProxy::new("unused in browser test")),
             limits,
             WireDeadlines::default(),
         )
@@ -1804,7 +1789,7 @@ async fn confined_protobuf_stdio_rpc_roundtrip_over_binary() {
             plain_child.as_mut().unwrap(),
             ConnectionEpoch::new(7),
             host_info,
-            Arc::new(NoopHostProxy),
+            Arc::new(DenyAllHostCapProxy::new("unused in browser test")),
             limits,
             WireDeadlines::default(),
         )

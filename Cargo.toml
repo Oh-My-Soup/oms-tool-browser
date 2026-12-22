@@ -33,7 +33,7 @@ tokio-tungstenite = "0.26"
 url = "2"
 
 [dev-dependencies]
-oms-confinement = { path = "../oms-engine/crates/oms-confinement" }
+oms-confinement = { path = "../oms-platform/crates/oms-confinement" }
 
 [lints.rust]
 unreachable_pub = "warn"

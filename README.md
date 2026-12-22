@@ -31,7 +31,7 @@ The standalone `oms-tool-browser` server speaks RPC over stdio. It takes `--cdp-
 
 ## Development
 
-Requires Rust 1.100.1. Clone `oms-contracts` and `oms-engine` next to this repo.
+Requires Rust 1.100.1. Clone `oms-contracts` and `oms-platform` next to this repo.
 
 ```bash
 cargo test
