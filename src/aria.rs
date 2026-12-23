@@ -15,9 +15,9 @@ pub(crate) const MAX_PAGE_TEXT_BYTES: usize = 128 * 1024;
 /// each level needs a call on the stack.
 const MAX_TREE_DEPTH: usize = 256;
 
-/// Most elements of a page that a snapshot reads, and so the most handles that a tab keeps. The
-/// text of a result is full long before that.
-pub(crate) const MAX_TREE_NODES: usize = 50_000;
+/// Most elements that a snapshot has, and so the most handles that a tab keeps. These are the first
+/// ones of the page. The text of a result is full long before that.
+const MAX_TREE_NODES: usize = 50_000;
 
 /// Interactive ARIA roles that receive deterministic `[ref=eN]` handles (parity with upstream `INTERACTIVE_ROLES`).
 pub const INTERACTIVE_ARIA_ROLES: &[&str] = &[
@@ -135,17 +135,19 @@ impl AriaElementBox {
         (self.x + self.width * 0.5, self.y + self.height * 0.5)
     }
 
-    /// The part of the box inside a viewport of this size, `None` if no part of it is.
-    pub(crate) fn visible_part(&self, width: u32, height: u32) -> Option<Self> {
+    /// Where to click in a viewport of this size: the center or, if that is outside, the center of
+    /// the visible part. `None` if no part is visible.
+    pub(crate) fn click_point(&self, width: u32, height: u32) -> Option<(f64, f64)> {
+        let (width, height) = (f64::from(width), f64::from(height));
+        let (x, y) = self.center();
+        if (0.0..width).contains(&x) && (0.0..height).contains(&y) {
+            return Some((x, y));
+        }
         let (left, top) = (self.x.max(0.0), self.y.max(0.0));
-        let right = (self.x + self.width).min(f64::from(width));
-        let bottom = (self.y + self.height).min(f64::from(height));
-        (left < right && top < bottom).then_some(Self {
-            x: left,
-            y: top,
-            width: right - left,
-            height: bottom - top,
-        })
+        let right = (self.x + self.width).min(width);
+        let bottom = (self.y + self.height).min(height);
+        (left < right && top < bottom)
+            .then(|| (f64::midpoint(left, right), f64::midpoint(top, bottom)))
     }
 }
 
@@ -316,6 +318,8 @@ struct BuilderCtx<'a> {
     node_count: usize,
     /// Whether elements were left out because of [`MAX_TREE_DEPTH`].
     is_too_deep: bool,
+    /// Whether elements were left out because of [`MAX_TREE_NODES`].
+    is_too_large: bool,
 }
 
 fn build_subtree<'a>(
@@ -356,6 +360,14 @@ fn build_subtree<'a>(
         }
         return promoted;
     }
+
+    // Counted on the way down. The browser lists the page level by level, so the end of its list is
+    // not the end of the page.
+    if ctx.node_count >= MAX_TREE_NODES {
+        ctx.is_too_large = true;
+        return Vec::new();
+    }
+    ctx.node_count += 1;
 
     let name = raw
         .name
@@ -408,7 +420,6 @@ fn build_subtree<'a>(
 
     let contains_interactive =
         is_interactive || children.iter().any(|child| child.contains_interactive);
-    ctx.node_count += 1;
 
     vec![CompiledAriaNode {
         node_id: raw.node_id.clone(),
@@ -440,10 +451,6 @@ pub fn compile_aria_snapshot(
             roots: Vec::new(),
         };
     }
-
-    // The browser lists an element before its children, so the first ones form a tree.
-    let is_too_large = raw_nodes.len() > MAX_TREE_NODES;
-    let raw_nodes = raw_nodes.get(..MAX_TREE_NODES).unwrap_or(raw_nodes);
 
     let mut by_id: HashMap<&str, &RawCdpAxNode> = HashMap::with_capacity(raw_nodes.len());
     let mut children_map: HashMap<&str, Vec<&str>> = HashMap::with_capacity(raw_nodes.len());
@@ -493,6 +500,7 @@ pub fn compile_aria_snapshot(
         refs: BTreeMap::new(),
         node_count: 0,
         is_too_deep: false,
+        is_too_large: false,
     };
 
     let mut roots = Vec::new();
@@ -512,7 +520,7 @@ pub fn compile_aria_snapshot(
     }
 
     let mut readable_summary = build_readable_summary(&roots);
-    if is_too_large {
+    if ctx.is_too_large {
         for text in [&mut aria_tree, &mut readable_summary] {
             *text = format!(
                 "{text}\n[the page has more than {MAX_TREE_NODES} elements, the rest is left out]"
@@ -769,6 +777,32 @@ mod tests {
         nodes.truncate(MAX_TREE_NODES);
         let snapshot = compile_aria_snapshot(&nodes, AriaSnapshotOptions::default());
         assert!(!snapshot.aria_tree.contains("elements, the rest"));
+    }
+
+    #[test]
+    fn the_first_rows_of_a_long_table_keep_their_links() {
+        // The browser lists all rows, then all cells, then all links.
+        let mut nodes = vec![node(0, None, "document", "Table")];
+        nodes.extend((0..10_000).map(|row| node(1 + row, Some(0), "row", "")));
+        nodes.extend((0..50_000).map(|cell| node(10_001 + cell, Some(1 + cell / 5), "cell", "")));
+        nodes.extend((0..50_000).map(|link| node(60_001 + link, Some(10_001 + link), "link", "")));
+        let snapshot = compile_aria_snapshot(
+            &nodes,
+            AriaSnapshotOptions {
+                interactive_only: true,
+                ..AriaSnapshotOptions::default()
+            },
+        );
+        // A row with its cells and links has 11 elements. After 4545 rows there is room for one
+        // more row with one link and the cell after it.
+        assert_eq!(snapshot.node_count, MAX_TREE_NODES);
+        assert_eq!(snapshot.refs.len(), 4545 * 5 + 1);
+        for link in 0..5 {
+            let target = &snapshot.refs[&format!("e{}", link + 1)];
+            assert_eq!(target.node_id, (60_001 + link).to_string());
+        }
+        assert!(snapshot.aria_tree.contains("- link [ref=e1]"));
+        assert!(snapshot.aria_tree.contains("more than 50000 elements"));
     }
 
     #[test]

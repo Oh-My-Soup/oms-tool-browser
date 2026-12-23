@@ -64,12 +64,13 @@ impl BrowserSupervisor {
     }
 
     /// Find the element of a `[ref=eN]` handle from the latest snapshot, scroll it into view and
-    /// return it with the point to click.
+    /// return it with the point to click. An error if a click there does not reach the element.
     async fn resolve_ref_click_point(
-        &self,
+        &mut self,
         tab_name: &str,
         raw_ref: &str,
-        access: &PageAccess,
+        granted_caps: &[CapabilitySpec],
+        access: &mut PageAccess,
     ) -> Result<(AriaRefTarget, f64, f64), BrowserError> {
         let canonical_ref = parse_aria_ref_selector(raw_ref).ok_or_else(|| {
             BrowserError::InvalidArgument(format!(
@@ -87,10 +88,11 @@ impl BrowserSupervisor {
                 aria_ref: canonical_ref.clone(),
             }
         })?;
+        let viewport = tab.viewport;
 
         // The box of the snapshot does not know what was scrolled since.
         let session_id = access.session_id.as_deref();
-        let live_box = match target.backend_node_id {
+        let pieces = match target.backend_node_id {
             Some(backend_id) => {
                 let _ = access
                     .client
@@ -102,22 +104,42 @@ impl BrowserSupervisor {
                     .await?;
                 access
                     .client
-                    .dom_get_box_model(session_id, backend_id)
+                    .dom_get_content_quads(session_id, backend_id)
                     .await?
             }
-            None => None,
+            None => target.bounds.into_iter().collect(),
         };
-        let bounds = live_box.or(target.bounds).ok_or_else(|| {
-            BrowserError::InvalidArgument(format!(
+        let points: Vec<(f64, f64)> = pieces
+            .iter()
+            .filter_map(|piece| piece.click_point(viewport.width, viewport.height))
+            .collect();
+        let Some(&first) = points.first() else {
+            return Err(BrowserError::InvalidArgument(format!(
                 "`{canonical_ref}` is not visible, so it cannot be clicked"
-            ))
-        })?;
-        // The center of an editor that is higher than the viewport can be outside of it.
-        let (x, y) = bounds
-            .visible_part(tab.viewport.width, tab.viewport.height)
-            .unwrap_or(bounds)
-            .center();
-        validate_viewport_point(x, y, tab.viewport)?;
+            )));
+        };
+
+        // The boxes do not know what covers the element, or what a scrolled area cuts off.
+        let reached = match target.backend_node_id {
+            Some(backend_id) => {
+                access
+                    .client
+                    .dom_first_reached_point(session_id, backend_id, &points)
+                    .await?
+            }
+            None => Ok(first),
+        };
+        let (x, y) = match reached {
+            Ok(point) => point,
+            Err(tag) => {
+                self.check_page_origin(tab_name, granted_caps, access)
+                    .await?;
+                let (x, y) = first;
+                return Err(BrowserError::InvalidArgument(format!(
+                    "`{canonical_ref}` was not clicked: it is covered or cut off at ({x}, {y}), where the page shows `{tag}`"
+                )));
+            }
+        };
         Ok((target, x, y))
     }
 
@@ -133,9 +155,9 @@ impl BrowserSupervisor {
 
         match (aria_ref, coords) {
             (Some(raw_ref), _) => {
-                let access = self.begin_page_access(&tab_name, granted_caps).await?;
+                let mut access = self.begin_page_access(&tab_name, granted_caps).await?;
                 let (target, x, y) = self
-                    .resolve_ref_click_point(&tab_name, raw_ref, &access)
+                    .resolve_ref_click_point(&tab_name, raw_ref, granted_caps, &mut access)
                     .await?;
                 access
                     .client
@@ -190,7 +212,7 @@ impl BrowserSupervisor {
         let mut access = self.begin_page_access(&tab_name, granted_caps).await?;
         let focused_ref = if let Some(raw_ref) = aria_ref {
             let (target, x, y) = self
-                .resolve_ref_click_point(&tab_name, raw_ref, &access)
+                .resolve_ref_click_point(&tab_name, raw_ref, granted_caps, &mut access)
                 .await?;
             access
                 .client
@@ -224,7 +246,7 @@ impl BrowserSupervisor {
         let tab_name = normalize_tab_name(name);
         let mut access = self.begin_page_access(&tab_name, granted_caps).await?;
         let (target, x, y) = self
-            .resolve_ref_click_point(&tab_name, aria_ref, &access)
+            .resolve_ref_click_point(&tab_name, aria_ref, granted_caps, &mut access)
             .await?;
 
         // Focus element via left click, clear existing text, then type `value`.
@@ -274,7 +296,7 @@ impl BrowserSupervisor {
         let mut access = self.begin_page_access(&tab_name, granted_caps).await?;
         if let Some(raw_ref) = aria_ref {
             let (_, x, y) = self
-                .resolve_ref_click_point(&tab_name, raw_ref, &access)
+                .resolve_ref_click_point(&tab_name, raw_ref, granted_caps, &mut access)
                 .await?;
             access
                 .client

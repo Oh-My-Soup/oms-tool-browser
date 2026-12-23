@@ -106,8 +106,13 @@ struct MockCdpState {
     hang_up_after: Option<&'static str>,
     /// Elements have no box, as if the page did not show them.
     without_boxes: bool,
-    /// The box of every element, in place of the usual ones.
-    content_quad: Option<[f64; 8]>,
+    /// The pieces of every element, in place of the usual ones.
+    content_quads: Option<Vec<[f64; 8]>>,
+    /// The area (left, top, right, bottom) in which a click reaches the element it is meant for, and
+    /// the tag that is around it. Without it every click does.
+    reachable: Option<([f64; 4], &'static str)>,
+    /// The accessibility tree, in place of the usual one.
+    ax_nodes: Option<Vec<Value>>,
     /// Accept new TCP connections, but never answer the WebSocket handshake.
     ignore_new_connections: bool,
 }
@@ -321,6 +326,9 @@ impl MockCdpServer {
                                     post_events.push(load_ev);
                                     json!({ "frameId": "frame-main" })
                                 }
+                                "Accessibility.getFullAXTree" if guard.ax_nodes.is_some() => {
+                                    json!({ "nodes": guard.ax_nodes })
+                                }
                                 "Accessibility.getFullAXTree" => {
                                     for url in std::mem::take(&mut guard.navigate_during_snapshot) {
                                         guard.show_page(&session_target, &url);
@@ -395,11 +403,27 @@ impl MockCdpServer {
                                         }
                                     })
                                 }
-                                "DOM.getBoxModel" if guard.without_boxes => json!({}),
-                                "DOM.getBoxModel" if guard.content_quad.is_some() => {
-                                    json!({ "model": { "content": guard.content_quad } })
+                                "Page.createIsolatedWorld" => json!({ "executionContextId": 7 }),
+                                "Runtime.callFunctionOn" => {
+                                    let points: Vec<[f64; 2]> = serde_json::from_value(
+                                        params["arguments"][0]["value"].clone(),
+                                    )
+                                    .expect("points");
+                                    let ([left, top, right, bottom], tag) = guard
+                                        .reachable
+                                        .unwrap_or(([0.0, 0.0, f64::MAX, f64::MAX], ""));
+                                    let reached = points.iter().position(|[x, y]| {
+                                        (left..right).contains(x) && (top..bottom).contains(y)
+                                    });
+                                    let value =
+                                        reached.map_or_else(|| json!(tag), |index| json!(index));
+                                    json!({ "result": { "value": value } })
                                 }
-                                "DOM.getBoxModel" => {
+                                "DOM.getContentQuads" if guard.without_boxes => json!({}),
+                                "DOM.getContentQuads" if guard.content_quads.is_some() => {
+                                    json!({ "quads": guard.content_quads })
+                                }
+                                "DOM.getContentQuads" => {
                                     let bid = params
                                         .get("backendNodeId")
                                         .and_then(Value::as_i64)
@@ -407,16 +431,16 @@ impl MockCdpServer {
                                     if bid == 101 {
                                         // Button at (200, 300) size 100x40 -> center (250, 320)
                                         json!({
-                                            "model": {
-                                                "content": [200.0, 300.0, 300.0, 300.0, 300.0, 340.0, 200.0, 340.0]
-                                            }
+                                            "quads": [
+                                                [200.0, 300.0, 300.0, 300.0, 300.0, 340.0, 200.0, 340.0]
+                                            ]
                                         })
                                     } else {
                                         // Textbox at (200, 220) size 240x36 -> center (320, 238)
                                         json!({
-                                            "model": {
-                                                "content": [200.0, 220.0, 440.0, 220.0, 440.0, 256.0, 200.0, 256.0]
-                                            }
+                                            "quads": [
+                                                [200.0, 220.0, 440.0, 220.0, 440.0, 256.0, 200.0, 256.0]
+                                            ]
                                         })
                                     }
                                 }
@@ -2148,7 +2172,7 @@ async fn an_element_is_scrolled_to_and_never_guessed() {
         let state = browser.state.lock().expect("mock state");
         assert_eq!(
             state.command_count("DOM.scrollIntoViewIfNeeded"),
-            state.command_count("DOM.getBoxModel")
+            state.command_count("DOM.getContentQuads")
         );
         state.mouse_events.len()
     };
@@ -2175,7 +2199,7 @@ async fn an_element_higher_than_the_viewport_is_clicked_where_it_is_visible() {
         .expect("snapshot");
     let show_at = |top: f64, bottom: f64| {
         let quad = [200.0, top, 440.0, top, 440.0, bottom, 200.0, bottom];
-        browser.state.lock().expect("mock state").content_quad = Some(quad);
+        browser.state.lock().expect("mock state").content_quads = Some(vec![quad]);
     };
 
     show_at(100.0, 3000.0);
@@ -2190,9 +2214,152 @@ async fn an_element_higher_than_the_viewport_is_clicked_where_it_is_visible() {
     show_at(-500.0, -100.0);
     let error = supervisor.click(None, Some("e2"), None, &[]).await;
     assert!(
-        matches!(error, Err(BrowserError::InvalidArgument(_))),
+        matches!(&error, Err(BrowserError::InvalidArgument(reason)) if reason.contains("`e2` is not visible")),
         "got {error:?}"
     );
+}
+
+#[tokio::test]
+async fn a_high_element_in_a_scrolled_area_is_never_clicked_outside_of_it() {
+    let browser = MockCdpServer::start().await;
+    let (mut supervisor, _) = open_portal_tab(&browser).await;
+    supervisor
+        .snapshot_tab(None, AriaSnapshotOptions::default(), &[])
+        .await
+        .expect("snapshot");
+    let show_at = |top: f64, bottom: f64| {
+        let mut state = browser.state.lock().expect("mock state");
+        state.content_quads = Some(vec![[200.0, top, 440.0, top, 440.0, bottom, 200.0, bottom]]);
+        state.reachable = Some(([200.0, 100.0, 440.0, 300.0], "<footer>"));
+    };
+
+    // The browser scrolled the center of the editor into the middle of the area.
+    show_at(-1300.0, 1700.0);
+    let clicked = supervisor
+        .click(None, Some("e2"), None, &[])
+        .await
+        .expect("the center is visible");
+    assert_eq!(clicked["x"], 320.0);
+    assert_eq!(clicked["y"], 200.0);
+    let before = browser
+        .state
+        .lock()
+        .expect("mock state")
+        .mouse_events
+        .clone();
+
+    // The editor was visible in part, so the browser did not scroll.
+    show_at(100.0, 3100.0);
+    let error = supervisor
+        .fill(None, "e2", "text", &[])
+        .await
+        .expect_err("the point is below the area");
+    assert!(
+        matches!(&error, BrowserError::InvalidArgument(reason) if reason.contains("`<footer>`")),
+        "got {error:?}"
+    );
+    let state = browser.state.lock().expect("mock state");
+    assert_eq!(state.mouse_events, before);
+    assert_eq!(state.key_events, [] as [Value; 0]);
+}
+
+#[tokio::test]
+async fn a_covered_element_is_not_clicked() {
+    let browser = MockCdpServer::start().await;
+    let (mut supervisor, _) = open_portal_tab(&browser).await;
+    supervisor
+        .snapshot_tab(None, AriaSnapshotOptions::default(), &[])
+        .await
+        .expect("snapshot");
+    let cover = "<div id=\"cookies\">";
+    browser.state.lock().expect("mock state").reachable = Some(([0.0; 4], cover));
+
+    for error in [
+        supervisor.click(None, Some("e1"), None, &[]).await,
+        supervisor.type_text(None, Some("e2"), "text", &[]).await,
+        supervisor.fill(None, "e2", "text", &[]).await,
+        supervisor.press_key(None, Some("e2"), "Enter", &[]).await,
+    ] {
+        assert!(
+            matches!(&error, Err(BrowserError::InvalidArgument(reason)) if reason.contains(cover)),
+            "got {error:?}"
+        );
+    }
+    let state = browser.state.lock().expect("mock state");
+    assert_eq!(state.mouse_events, [] as [Value; 0]);
+    assert_eq!(state.key_events, [] as [Value; 0]);
+}
+
+#[tokio::test]
+async fn a_link_on_several_lines_is_clicked_on_the_first_line_that_can_be_reached() {
+    let browser = MockCdpServer::start().await;
+    let (mut supervisor, _) = open_portal_tab(&browser).await;
+    supervisor
+        .snapshot_tab(None, AriaSnapshotOptions::default(), &[])
+        .await
+        .expect("snapshot");
+    let line = |left: f64, top: f64| {
+        let (right, bottom) = (left + 100.0, top + 20.0);
+        [left, top, right, top, right, bottom, left, bottom]
+    };
+    {
+        let mut state = browser.state.lock().expect("mock state");
+        // The first line is above the viewport, and a header covers the second one.
+        state.content_quads = Some(vec![
+            line(300.0, -40.0),
+            line(0.0, 0.0),
+            line(0.0, 40.0),
+            line(0.0, 80.0),
+        ]);
+        state.reachable = Some(([0.0, 30.0, 1280.0, 896.0], "<header>"));
+    }
+    let clicked = supervisor
+        .click(None, Some("e1"), None, &[])
+        .await
+        .expect("two lines can be reached");
+    assert_eq!(clicked["x"], 50.0);
+    assert_eq!(clicked["y"], 50.0);
+}
+
+#[tokio::test]
+async fn an_element_without_size_is_not_clicked() {
+    let browser = MockCdpServer::start().await;
+    let (mut supervisor, _) = open_portal_tab(&browser).await;
+    supervisor
+        .snapshot_tab(None, AriaSnapshotOptions::default(), &[])
+        .await
+        .expect("snapshot");
+    browser.state.lock().expect("mock state").content_quads = Some(vec![[50.0; 8]]);
+    let error = supervisor.click(None, Some("e1"), None, &[]).await;
+    assert!(
+        matches!(&error, Err(BrowserError::InvalidArgument(reason)) if reason.contains("not visible")),
+        "got {error:?}"
+    );
+    let state = browser.state.lock().expect("mock state");
+    assert_eq!(state.mouse_events, [] as [Value; 0]);
+}
+
+#[tokio::test]
+async fn a_link_that_the_browser_lists_after_many_rows_keeps_its_ref() {
+    let browser = MockCdpServer::start().await;
+    let (mut supervisor, _) = open_portal_tab(&browser).await;
+    let node = |id: usize, parent: Option<&str>, role: &str| {
+        json!({
+            "nodeId": id.to_string(),
+            "parentId": parent,
+            "role": { "value": role },
+        })
+    };
+    let mut nodes = vec![node(0, None, "RootWebArea")];
+    nodes.extend((1..=50_001).map(|id| node(id, Some("0"), "row")));
+    nodes.push(node(50_002, Some("1"), "link"));
+    browser.state.lock().expect("mock state").ax_nodes = Some(nodes);
+
+    let snapshot = supervisor
+        .snapshot_tab(None, AriaSnapshotOptions::default(), &[])
+        .await
+        .expect("snapshot");
+    assert_eq!(snapshot.refs["e1"].node_id, "50002");
 }
 
 #[tokio::test]

@@ -3,7 +3,7 @@
 //! Multiplexes typed CDP JSON-RPC commands (`Target.createTarget`, `Target.getTargets`,
 //! `Target.closeTarget`, `Page.enable`, `Page.navigate`, `Page.getFrameTree`,
 //! `Emulation.setDeviceMetricsOverride`,
-//! `Accessibility.getFullAXTree`, `DOM.resolveNode`, `DOM.getBoxModel`,
+//! `Accessibility.getFullAXTree`, `DOM.resolveNode`, `DOM.getContentQuads`,
 //! `Input.dispatchMouseEvent`, `Input.dispatchKeyEvent`, `Runtime.evaluate`,
 //! `Page.captureScreenshot`) and streams async CDP events (`Page.frameNavigated`,
 //! `Page.loadEventFired`) with real-time `B5` redirect origin re-verification. The `Fetch` domain
