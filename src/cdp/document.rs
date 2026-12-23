@@ -3,7 +3,7 @@
 use serde_json::{Value, json};
 
 use crate::{
-    aria::{AriaElementBox, MAX_TREE_NODES, RawCdpAxNode},
+    aria::{AriaElementBox, RawCdpAxNode},
     cdp::{
         client::CdpClient,
         payload::{CdpEvalResult, CdpRemoteObject},
@@ -11,10 +11,43 @@ use crate::{
     error::BrowserError,
 };
 
+/// Runs on the target of a click, with points in the viewport. Returns the index of the first point
+/// where a click reaches the target. Without one it returns the tag of the element that is at the
+/// first point.
+const HIT_TEST: &str = r#"function (points) {
+  // A text or a pseudo-element cannot be hit itself, the element it belongs to is.
+  const isElement = this.nodeType === 1 && !this.nodeName.startsWith("::");
+  const target = isElement ? this : (this.element ?? this.parentNode);
+  const root = target.getRootNode();
+  // Text in a slot counts as its host, which is also around the target. What shows it comes next.
+  const hosts = [];
+  for (let { host } = root; host; { host } = host.getRootNode()) hosts.push(host);
+  const hitAt = ([x, y]) =>
+    root.elementsFromPoint(x, y).find((element) => !hosts.includes(element));
+  // Look down from the target: an element does not tell which closed shadow root shows it.
+  const holds = (node, hit) =>
+    node.contains(hit) ||
+    [node, ...(node.querySelectorAll?.("slot") ?? [])].some((slot) =>
+      slot.assignedNodes?.().some((assigned) => holds(assigned, hit)),
+    );
+  // A click on a label goes to its control, except on a link or another control in the label.
+  const labels = [...(target.labels ?? [])];
+  const controls = "label, a[href], button, input, select, textarea";
+  const reached = points.findIndex((point) => {
+    const hit = hitAt(point);
+    return hit && (holds(target, hit) || labels.includes(hit.closest(controls)));
+  });
+  if (reached >= 0) return reached;
+  const hit = hitAt(points[0]);
+  if (!hit) return "nothing";
+  const attributes = ["id", "class"]
+    .filter((name) => hit.hasAttribute(name))
+    .map((name) => ` ${name}="${hit.getAttribute(name)}"`);
+  return `<${hit.localName}${attributes.join("")}>`.slice(0, 120).replace(/[^ -~]/g, "?");
+}"#;
+
 impl CdpClient {
     /// `Accessibility.getFullAXTree` -> returns flat vector of [`RawCdpAxNode`]s.
-    ///
-    /// Returns at most one node more than a snapshot reads, which shows that some are missing.
     pub async fn accessibility_get_full_ax_tree(
         &self,
         session_id: Option<&str>,
@@ -22,12 +55,9 @@ impl CdpClient {
         let mut res = self
             .send_command("Accessibility.getFullAXTree", json!({}), session_id)
             .await?;
-        let mut nodes_val = res
+        let nodes_val = res
             .get_mut("nodes")
             .map_or_else(|| Value::Array(Vec::new()), Value::take);
-        if let Value::Array(nodes) = &mut nodes_val {
-            nodes.truncate(MAX_TREE_NODES.saturating_add(1));
-        }
         serde_json::from_value(nodes_val).map_err(|error| BrowserError::CdpProtocol {
             code: None,
             message: format!("malformed Accessibility.getFullAXTree payload: {error}"),
@@ -75,44 +105,82 @@ impl CdpClient {
         }
     }
 
-    /// `DOM.getBoxModel` by `backendNodeId` -> extracts bounding [`AriaElementBox`] from `content` or `border` quad.
-    pub async fn dom_get_box_model(
+    /// The first of `points` where a click reaches `backend_node_id`, a part of it or its label.
+    /// Without one it is the tag of the element that is at the first point.
+    pub(crate) async fn dom_first_reached_point(
         &self,
         session_id: Option<&str>,
         backend_node_id: i64,
-    ) -> Result<Option<AriaElementBox>, BrowserError> {
-        let res = match self
+        points: &[(f64, f64)],
+    ) -> Result<Result<(f64, f64), String>, BrowserError> {
+        // Scripts of the page cannot change the functions of an isolated world. The browser makes
+        // only one with this name for each document.
+        let frame_id = self.page_main_frame_id(session_id).await?;
+        let world = self
             .send_command(
-                "DOM.getBoxModel",
+                "Page.createIsolatedWorld",
+                json!({ "frameId": frame_id, "worldName": "oms-tool-browser" }),
+                session_id,
+            )
+            .await?;
+        let node = self
+            .send_command(
+                "DOM.resolveNode",
+                json!({
+                    "backendNodeId": backend_node_id,
+                    "executionContextId": world.get("executionContextId"),
+                }),
+                session_id,
+            )
+            .await?;
+        let reply = self
+            .send_command(
+                "Runtime.callFunctionOn",
+                json!({
+                    "objectId": node.pointer("/object/objectId"),
+                    "functionDeclaration": HIT_TEST,
+                    "arguments": [{ "value": points }],
+                    "returnByValue": true,
+                    "silent": true,
+                }),
+                session_id,
+            )
+            .await?;
+        let reached = reply.pointer("/result/value");
+        if let Some(tag) = reached.and_then(Value::as_str) {
+            return Ok(Err(tag.to_owned()));
+        }
+        reached
+            .and_then(Value::as_u64)
+            .and_then(|index| usize::try_from(index).ok())
+            .and_then(|index| points.get(index))
+            .map(|point| Ok(*point))
+            .ok_or_else(|| BrowserError::CdpProtocol {
+                code: None,
+                message: "could not check which element a click reaches".to_owned(),
+            })
+    }
+
+    /// `DOM.getContentQuads` by `backendNodeId` -> the box of each piece of the element that has a
+    /// size. A link has one piece for each line that it is on.
+    pub(crate) async fn dom_get_content_quads(
+        &self,
+        session_id: Option<&str>,
+        backend_node_id: i64,
+    ) -> Result<Vec<AriaElementBox>, BrowserError> {
+        match self
+            .send_command(
+                "DOM.getContentQuads",
                 json!({ "backendNodeId": backend_node_id }),
                 session_id,
             )
             .await
         {
-            Ok(value) => value,
-            Err(BrowserError::CdpProtocol { .. }) => return Ok(None),
-            Err(error) => return Err(error),
-        };
-
-        let quad = res
-            .pointer("/model/content")
-            .or_else(|| res.pointer("/model/border"))
-            .and_then(Value::as_array);
-        if let Some([x1, y1, x2, y2, x3, y3, x4, y4, ..]) = quad.map(Vec::as_slice) {
-            let xs = [x1, x2, x3, x4].map(|point| point.as_f64().unwrap_or(0.0));
-            let ys = [y1, y2, y3, y4].map(|point| point.as_f64().unwrap_or(0.0));
-            let min_x = xs.into_iter().fold(f64::INFINITY, f64::min);
-            let max_x = xs.into_iter().fold(f64::NEG_INFINITY, f64::max);
-            let min_y = ys.into_iter().fold(f64::INFINITY, f64::min);
-            let max_y = ys.into_iter().fold(f64::NEG_INFINITY, f64::max);
-            return Ok(Some(AriaElementBox {
-                x: min_x,
-                y: min_y,
-                width: (max_x - min_x).max(1.0),
-                height: (max_y - min_y).max(1.0),
-            }));
+            Ok(reply) => Ok(boxes_with_size(&reply)),
+            // An element without a layout has no quads.
+            Err(BrowserError::CdpProtocol { .. }) => Ok(Vec::new()),
+            Err(error) => Err(error),
         }
-        Ok(None)
     }
 
     /// `Runtime.evaluate` (caller MUST authorize `BrowserEval` prior to calling!).
@@ -166,5 +234,56 @@ impl CdpClient {
             result: result_obj,
             exception_text,
         })
+    }
+}
+
+/// The box around each quad of a `DOM.getContentQuads` reply, without the empty ones.
+fn boxes_with_size(reply: &Value) -> Vec<AriaElementBox> {
+    let quads = reply.get("quads").and_then(Value::as_array);
+    quads
+        .into_iter()
+        .flatten()
+        .filter_map(|quad| {
+            let [x1, y1, x2, y2, x3, y3, x4, y4] = quad.as_array()?.as_slice() else {
+                return None;
+            };
+            let xs = [x1, x2, x3, x4].map(|point| point.as_f64().unwrap_or(0.0));
+            let ys = [y1, y2, y3, y4].map(|point| point.as_f64().unwrap_or(0.0));
+            let min_x = xs.into_iter().fold(f64::INFINITY, f64::min);
+            let max_x = xs.into_iter().fold(f64::NEG_INFINITY, f64::max);
+            let min_y = ys.into_iter().fold(f64::INFINITY, f64::min);
+            let max_y = ys.into_iter().fold(f64::NEG_INFINITY, f64::max);
+            (min_x < max_x && min_y < max_y).then_some(AriaElementBox {
+                x: min_x,
+                y: min_y,
+                width: max_x - min_x,
+                height: max_y - min_y,
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pieces_without_size_have_no_box() {
+        let quad = |width: f64, height: f64| {
+            let (right, bottom) = (10.0 + width, 20.0 + height);
+            json!([10.0, 20.0, right, 20.0, right, bottom, 10.0, bottom])
+        };
+        let reply = json!({
+            "quads": [quad(0.0, 0.0), quad(0.0, 40.0), quad(30.0, 40.0), quad(30.0, 0.0)],
+        });
+        assert_eq!(
+            boxes_with_size(&reply),
+            [AriaElementBox {
+                x: 10.0,
+                y: 20.0,
+                width: 30.0,
+                height: 40.0,
+            }]
+        );
     }
 }
