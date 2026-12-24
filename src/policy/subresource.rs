@@ -3,7 +3,7 @@
 use oms_contracts::CapabilitySpec;
 use serde::{Deserialize, Serialize};
 
-use super::{BrowserSecurityPolicy, NormalizedOrigin};
+use super::{BrowserSecurityPolicy, NormalizedOrigin, validate_navigation_url};
 use crate::error::BrowserError;
 
 /// Rule for subresources: scripts, styles, images, embedded frames, `fetch` calls and every other
@@ -14,8 +14,9 @@ pub enum SubresourceRule {
     /// Only from granted origins and the origin that the tab shows.
     #[default]
     GrantedOrigins,
-    /// From every public `http` or `https` address. The addresses that no page may be opened on,
-    /// such as loopback and cloud metadata addresses, stay blocked.
+    /// From granted origins, the origin that the tab shows, and every public `http` or `https`
+    /// address. Ungranted loopback, private-network, and cloud metadata addresses stay blocked
+    /// even when `allow_loopback` or `allow_private_networks` is enabled for explicit origins.
     PublicOrigins,
 }
 
@@ -48,12 +49,13 @@ impl BrowserSecurityPolicy {
         let Some(origin) = self.validate_url(raw_url, false)? else {
             return Ok(());
         };
-        let allowed = self.subresource_rule == SubresourceRule::PublicOrigins
-            || document_origin == Some(&origin)
+        let allowed = document_origin == Some(&origin)
             || self
                 .collect_origin_grants(granted_caps)
                 .iter()
-                .any(|(granted, _)| *granted == origin);
+                .any(|(granted, _)| *granted == origin)
+            || (self.subresource_rule == SubresourceRule::PublicOrigins
+                && matches!(validate_navigation_url(raw_url, false), Ok(Some(_))));
         if allowed {
             return Ok(());
         }
