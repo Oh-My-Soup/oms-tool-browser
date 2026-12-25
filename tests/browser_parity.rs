@@ -29,11 +29,13 @@ use oms_tool_browser::{
     BrowserActionKind, BrowserEvaluateTool, BrowserMode, BrowserSecurityPolicy, BrowserSupervisor,
     BrowserTool, BrowserToolConfig, MAX_EVAL_EXPRESSION_BYTES, MAX_EVAL_RESULT_BYTES,
     MAX_STORAGE_STATE_FILE_BYTES, MAX_STORAGE_VALUE_BYTES, ManagedBrowserLaunchConfig,
-    ManagedBrowserLauncher, REDACTED_VALUE, classify_browser_action,
+    ManagedBrowserLauncher, NormalizedOrigin, REDACTED_VALUE, SubresourceRule,
+    canonicalize_confinement_root, classify_browser_action,
 };
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
+use url::Url;
 
 fn make_ctx(call_id: u64) -> ToolExecutionContext {
     ToolExecutionContext {
@@ -125,9 +127,11 @@ struct RichMockState {
     eval_exception_override: Option<String>,
     override_frame_url: Option<String>,
     switch_frame_url_on_locate: Option<String>,
+    switch_frame_url_on_get_cookies: Option<String>,
     hit_test_blocker: Option<String>,
     write_storage_origin_override: Option<String>,
     last_write_storage_payload: Option<Value>,
+    get_cookies_params: Vec<Value>,
     last_set_cookies_wire: Vec<Value>,
     last_delete_cookies_wire: Vec<Value>,
     detached_backend_node_ids: Vec<i64>,
@@ -201,7 +205,7 @@ impl RichMockServer {
                         return;
                     };
                     let (mut sink, mut stream) = ws.split();
-                    let mut current_url = "about:blank".to_owned();
+                    let mut session_urls = std::collections::BTreeMap::<String, String>::new();
                     let mut local_seq = my_seq;
 
                     while let Some(Ok(msg)) = stream.next().await {
@@ -244,10 +248,12 @@ impl RichMockServer {
                                 "Target.getTargets" => json!({ "targetInfos": [] }),
                                 "Target.closeTarget" => json!({ "success": true }),
                                 "Page.getFrameTree" => {
-                                    let frame_url = guard
-                                        .override_frame_url
-                                        .as_deref()
-                                        .unwrap_or(current_url.as_str());
+                                    let session_key = session_id.as_deref().unwrap_or("");
+                                    let session_url = session_urls
+                                        .get(session_key)
+                                        .map_or("about:blank", String::as_str);
+                                    let frame_url =
+                                        guard.override_frame_url.as_deref().unwrap_or(session_url);
                                     json!({
                                         "frameTree": {
                                             "frame": { "id": "frame-main", "url": frame_url }
@@ -256,7 +262,9 @@ impl RichMockServer {
                                 }
                                 "Page.navigate" => {
                                     let url = params["url"].as_str().unwrap_or("").to_owned();
-                                    current_url.clone_from(&url);
+                                    let session_key =
+                                        session_id.as_deref().unwrap_or("").to_owned();
+                                    session_urls.insert(session_key, url.clone());
                                     let mut nav_ev = json!({
                                         "method": "Page.frameNavigated",
                                         "params": { "frame": { "id": "frame-main", "url": url } }
@@ -455,15 +463,30 @@ impl RichMockServer {
                                         }
                                     } else if decl.contains("window.localStorage") {
                                         // ISOLATED_READ_STORAGE_FN
-                                        json!({
-                                            "result": {
-                                                "value": {
-                                                    "origin": "https://portal.example.com",
-                                                    "local_storage": guard.local_storage,
-                                                    "session_storage": guard.session_storage
+                                        let session_key = session_id.as_deref().unwrap_or("");
+                                        let session_url = session_urls
+                                            .get(session_key)
+                                            .map_or("about:blank", String::as_str);
+                                        let frame_url = guard
+                                            .override_frame_url
+                                            .as_deref()
+                                            .unwrap_or(session_url);
+                                        let origin = NormalizedOrigin::parse(frame_url)
+                                            .map(|norm| norm.as_str().to_owned())
+                                            .ok();
+                                        if let Some(live_origin) = origin {
+                                            json!({
+                                                "result": {
+                                                    "value": {
+                                                        "origin": live_origin,
+                                                        "local_storage": guard.local_storage,
+                                                        "session_storage": guard.session_storage
+                                                    }
                                                 }
-                                            }
-                                        })
+                                            })
+                                        } else {
+                                            json!({ "result": { "value": Value::Null } })
+                                        }
                                     } else if decl.contains("this.isConnected") {
                                         // ISOLATED_NODE_IS_CONNECTED_FN
                                         let oid = params["objectId"].as_str().unwrap_or("");
@@ -527,7 +550,25 @@ impl RichMockServer {
                                         .encode(&guard.screenshot_bytes);
                                     json!({ "data": b64 })
                                 }
-                                "Network.getCookies" => json!({ "cookies": guard.cookies }),
+                                "Network.getCookies" => {
+                                    guard.get_cookies_params.push(params.clone());
+                                    let matched = match params.get("urls").and_then(Value::as_array)
+                                    {
+                                        Some(urls) => guard
+                                            .cookies
+                                            .iter()
+                                            .filter(|cookie| cookie_matches_any_url(cookie, urls))
+                                            .cloned()
+                                            .collect::<Vec<_>>(),
+                                        None => guard.cookies.clone(),
+                                    };
+                                    if let Some(next_url) =
+                                        guard.switch_frame_url_on_get_cookies.take()
+                                    {
+                                        guard.override_frame_url = Some(next_url);
+                                    }
+                                    json!({ "cookies": matched })
+                                }
                                 "Network.setCookies" => {
                                     if let Some(list) = params["cookies"].as_array() {
                                         guard.last_set_cookies_wire = list.clone();
@@ -608,6 +649,37 @@ impl Drop for RichMockServer {
     fn drop(&mut self) {
         self.task.abort();
     }
+}
+
+fn cookie_matches_any_url(cookie: &Value, urls: &[Value]) -> bool {
+    let cookie_domain = cookie
+        .get("domain")
+        .and_then(Value::as_str)
+        .map(str::to_ascii_lowercase)
+        .or_else(|| {
+            cookie
+                .get("url")
+                .and_then(Value::as_str)
+                .and_then(|raw| Url::parse(raw).ok())
+                .and_then(|parsed| parsed.host_str().map(str::to_ascii_lowercase))
+        });
+    let Some(raw_domain) = cookie_domain else {
+        return false;
+    };
+    let bare_domain = raw_domain.trim_start_matches('.');
+    let is_wildcard = raw_domain.starts_with('.');
+    urls.iter().filter_map(Value::as_str).any(|raw_url| {
+        let Ok(parsed) = Url::parse(raw_url) else {
+            return false;
+        };
+        let Some(host) = parsed.host_str().map(str::to_ascii_lowercase) else {
+            return false;
+        };
+        if host == bare_domain {
+            return true;
+        }
+        is_wildcard && host.ends_with(&format!(".{bare_domain}"))
+    })
 }
 
 fn default_ax_nodes(status_text: &str) -> Vec<Value> {
@@ -1560,7 +1632,10 @@ async fn console_network_har_cookies_storage_downloads_dialogs_emulation_tracing
             .as_str()
             .expect("confined_path"),
     );
-    assert!(confined_dl.starts_with(fs::canonicalize(&workspace).expect("canon workspace")));
+    assert!(
+        confined_dl
+            .starts_with(canonicalize_confinement_root(&workspace).expect("canon workspace"))
+    );
 
     // 4. JS dialog inspect + accept with prompt_text + auto policy
     let dlg_state = tool
@@ -3005,4 +3080,282 @@ async fn aria_ref_wait_queries_live_node_attachment_and_trace_stop_fails_fast_wh
         !sent_tracing_end,
         "inactive trace_stop must not issue Tracing.end"
     );
+}
+
+#[tokio::test]
+async fn storage_state_export_and_get_cookies_scope_to_main_origin_skip_opaque_and_reject_mid_export_origin_change()
+ {
+    let server = RichMockServer::start().await;
+    let workspace = make_temp_dir("cookie-scope-ws");
+    let private_dir = make_temp_dir("cookie-scope-priv");
+
+    // Seed both main-frame cookies and embedded cross-origin subframe cookies.
+    {
+        let mut guard = server.state.lock().expect("lock");
+        guard.cookies = vec![
+            json!({
+                "name": "portal_session",
+                "value": "portal-raw-secret",
+                "domain": "portal.example.com",
+                "path": "/",
+                "httpOnly": true,
+                "secure": true,
+                "sameSite": "Strict"
+            }),
+            json!({
+                "name": "iframe_session",
+                "value": "thirdparty-iframe-raw-secret",
+                "domain": "iframe.thirdparty.example",
+                "path": "/",
+                "httpOnly": true,
+                "secure": true,
+                "sameSite": "None"
+            }),
+        ];
+    }
+
+    let tool = BrowserTool::new(
+        BrowserToolConfig::new(&server.ws_url)
+            .with_workspace_root(&workspace)
+            .with_storage_state_dir(&private_dir)
+            .with_policy(
+                BrowserSecurityPolicy::new()
+                    .with_allowed_origin("https://portal.example.com")
+                    .expect("portal origin")
+                    .with_allowed_origin("https://origin-a.example.com")
+                    .expect("origin a")
+                    .with_allowed_origin("https://origin-b.example.com")
+                    .expect("origin b")
+                    .with_subresource_rule(SubresourceRule::PublicOrigins),
+            ),
+    );
+
+    let mut portal_export_caps = portal_caps();
+    portal_export_caps.push(storage_state_secret_cap("https://portal.example.com"));
+
+    tool.execute(
+        make_invocation(
+            1,
+            BROWSER_TOOL_ID,
+            json!({ "action": "open", "url": "https://portal.example.com/dashboard" }),
+            portal_export_caps.clone(),
+        ),
+        make_ctx(1),
+    )
+    .await
+    .expect("open portal tab");
+
+    // 1. export_storage_state passes explicit main-frame URL to Network.getCookies and excludes
+    // cross-origin subframe cookies even under SubresourceRule::PublicOrigins.
+    let exported = tool
+        .execute(
+            make_invocation(
+                2,
+                BROWSER_TOOL_ID,
+                json!({
+                    "action": "storage_state",
+                    "operation": "export",
+                    "path": "portal-only.json"
+                }),
+                portal_export_caps.clone(),
+            ),
+            make_ctx(2),
+        )
+        .await
+        .expect("export portal storage_state");
+    assert_eq!(exported.details_json["cookie_count"], 1);
+    {
+        let guard = server.state.lock().expect("lock");
+        assert_eq!(
+            guard.get_cookies_params.last(),
+            Some(&json!({ "urls": ["https://portal.example.com/dashboard"] })),
+            "export_storage_state must scope Network.getCookies to the verified main-frame URL"
+        );
+    }
+    let exported_disk =
+        fs::read_to_string(private_dir.join("portal-only.json")).expect("read exported state");
+    assert!(exported_disk.contains("portal_session"));
+    assert!(exported_disk.contains("portal-raw-secret"));
+    assert!(
+        !exported_disk.contains("iframe_session")
+            && !exported_disk.contains("thirdparty-iframe-raw-secret")
+            && !exported_disk.contains("iframe.thirdparty.example"),
+        "cross-origin subframe cookies must never leak into exported storage_state: {exported_disk}"
+    );
+
+    // 2. cookies get with omitted urls also scopes Network.getCookies to the main-frame URL.
+    let cookies_out = tool
+        .execute(
+            make_invocation(
+                3,
+                BROWSER_TOOL_ID,
+                json!({ "action": "cookies", "operation": "get" }),
+                portal_caps(),
+            ),
+            make_ctx(3),
+        )
+        .await
+        .expect("get cookies");
+    assert_eq!(cookies_out.details_json["cookie_count"], 1);
+    assert_eq!(
+        cookies_out.details_json["cookies"][0]["name"],
+        "portal_session"
+    );
+    assert_eq!(
+        server.state.lock().expect("lock").get_cookies_params.last(),
+        Some(&json!({ "urls": ["https://portal.example.com/dashboard"] }))
+    );
+
+    // 3. about:blank opaque origin returns empty cookies without calling Network.getCookies.
+    let blank_caps = vec![
+        process_cap(BROWSER_NAV_CAPABILITY_HANDLE),
+        storage_state_secret_cap("about:blank"),
+    ];
+    tool.execute(
+        make_invocation(
+            4,
+            BROWSER_TOOL_ID,
+            json!({ "action": "open", "name": "blank" }),
+            blank_caps.clone(),
+        ),
+        make_ctx(4),
+    )
+    .await
+    .expect("open about:blank tab");
+    server
+        .state
+        .lock()
+        .expect("lock")
+        .get_cookies_params
+        .clear();
+    let blank_export = tool
+        .execute(
+            make_invocation(
+                5,
+                BROWSER_TOOL_ID,
+                json!({
+                    "action": "storage_state",
+                    "operation": "export",
+                    "name": "blank",
+                    "path": "blank.json"
+                }),
+                blank_caps.clone(),
+            ),
+            make_ctx(5),
+        )
+        .await
+        .expect("export storage_state on about:blank");
+    assert_eq!(blank_export.details_json["cookie_count"], 0);
+    assert_eq!(blank_export.details_json["origin_count"], 0);
+    assert!(
+        server
+            .state
+            .lock()
+            .expect("lock")
+            .get_cookies_params
+            .is_empty(),
+        "about:blank export must not invoke Network.getCookies with omitted urls"
+    );
+    let blank_cookies = tool
+        .execute(
+            make_invocation(
+                6,
+                BROWSER_TOOL_ID,
+                json!({ "action": "cookies", "operation": "get", "name": "blank" }),
+                blank_caps,
+            ),
+            make_ctx(6),
+        )
+        .await
+        .expect("get cookies on about:blank");
+    assert_eq!(blank_cookies.details_json["cookie_count"], 0);
+    assert!(
+        server
+            .state
+            .lock()
+            .expect("lock")
+            .get_cookies_params
+            .is_empty(),
+        "about:blank get_cookies must not invoke Network.getCookies"
+    );
+
+    // 4. Mid-export origin change between two BOTH-granted origins fails closed instead of
+    // pairing origin-a cookies with origin-b web storage.
+    {
+        let mut guard = server.state.lock().expect("lock");
+        guard.cookies = vec![
+            json!({
+                "name": "origin_a_cookie",
+                "value": "secret-a",
+                "domain": "origin-a.example.com",
+                "path": "/",
+                "httpOnly": true,
+                "secure": true
+            }),
+            json!({
+                "name": "origin_b_cookie",
+                "value": "secret-b",
+                "domain": "origin-b.example.com",
+                "path": "/",
+                "httpOnly": true,
+                "secure": true
+            }),
+        ];
+    }
+    let dual_export_caps = vec![
+        nav_cap("https://origin-a.example.com"),
+        nav_cap("https://origin-b.example.com"),
+        process_cap(BROWSER_NAV_CAPABILITY_HANDLE),
+        storage_state_secret_cap("https://origin-a.example.com"),
+        storage_state_secret_cap("https://origin-b.example.com"),
+    ];
+    tool.execute(
+        make_invocation(
+            7,
+            BROWSER_TOOL_ID,
+            json!({
+                "action": "open",
+                "name": "dual",
+                "url": "https://origin-a.example.com/start"
+            }),
+            dual_export_caps.clone(),
+        ),
+        make_ctx(7),
+    )
+    .await
+    .expect("open origin-a tab");
+
+    server
+        .state
+        .lock()
+        .expect("lock")
+        .switch_frame_url_on_get_cookies = Some("https://origin-b.example.com/account".to_owned());
+    let drift_err = tool
+        .execute(
+            make_invocation(
+                8,
+                BROWSER_TOOL_ID,
+                json!({
+                    "action": "storage_state",
+                    "operation": "export",
+                    "name": "dual",
+                    "path": "mixed-origins.json"
+                }),
+                dual_export_caps,
+            ),
+            make_ctx(8),
+        )
+        .await
+        .expect_err("mid-export origin shift between two granted origins must fail closed");
+    assert!(
+        matches!(&drift_err, SdkError::CapabilityDenied(msg) if msg.contains("RedirectOriginDenied")),
+        "expected RedirectOriginDenied on mid-export origin drift, got {drift_err:?}"
+    );
+    assert!(
+        !private_dir.join("mixed-origins.json").exists(),
+        "failed mid-export origin drift must not persist a mixed storage_state file"
+    );
+
+    drop(fs::remove_dir_all(&workspace));
+    drop(fs::remove_dir_all(&private_dir));
 }

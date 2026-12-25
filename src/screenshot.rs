@@ -1,5 +1,5 @@
 //! Multimodal `ImageRef` screenshot artifacts, raster dimension parsing, and screenshot diffing
-//! (`[P1-15]`, RFC-0002 `CS-37`).
+//! (RFC-0002 `CS-37`).
 
 use std::{collections::BTreeMap, fmt};
 

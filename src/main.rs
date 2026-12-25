@@ -1,5 +1,5 @@
 //! `oms-tool-browser` — Standalone confined Protobuf stdio RPC server binary
-//! (RFC-0001 v5 §4.2, §4.3, §4.4 Slot 3, §7 Phase 3, B5, `[P1-15]`).
+//! (RFC-0001 v5 §4.2, §4.3, §4.4 Slot 3, B5).
 
 #![forbid(unsafe_code)]
 #![expect(clippy::print_stderr, reason = "command line output")]

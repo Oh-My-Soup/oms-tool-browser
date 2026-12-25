@@ -1,6 +1,6 @@
 //! `oms-tool-browser` — Pure-Rust Chrome `DevTools` Protocol (CDP) WebSocket + Managed Browser
 //! Auto-Launch + ARIA Snapshot & Diffing + Multimodal `ImageRef` Screenshots + Browser Relay store
-//! pack for OMS v2 (RFC-0001 v5 §4.2, §4.3, §4.4 Slot 3, §6.2, §7 Phase 3, B5, `[P1-15]`).
+//! pack for OMS v2 (RFC-0001 v5 §4.2, §4.3, §4.4 Slot 3, §6.2, B5).
 //!
 //! # Security Guarantees
 //! - `#![forbid(unsafe_code)]` & zero process-global mutable statics (`BrowserSupervisor` is instance-scoped).

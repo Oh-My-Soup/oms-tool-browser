@@ -107,7 +107,9 @@ impl BrowserSupervisor {
         }))
     }
 
-    /// Read cookies for the tab (or specified authorized `urls`) via `Network.getCookies`.
+    /// Read cookies for the tab's current document URL (or explicitly authorized `urls`) via
+    /// `Network.getCookies`, never invoking CDP with omitted `urls` so cross-origin subframe
+    /// cookies cannot leak (`R13`, `R19`, `CS-54`).
     pub async fn get_cookies(
         &mut self,
         name: Option<&str>,
@@ -116,17 +118,44 @@ impl BrowserSupervisor {
     ) -> Result<Vec<BrowserCookie>, BrowserError> {
         if let Some(list) = urls {
             for candidate in list {
-                self.config
+                let (Some(_), _) = self
+                    .config
                     .policy
-                    .authorize_initial_navigation(candidate, granted_caps)?;
+                    .authorize_initial_navigation(candidate, granted_caps)?
+                else {
+                    return Err(BrowserError::InvalidArgument(format!(
+                        "cookie URL `{candidate}` must be an HTTP(S) URL"
+                    )));
+                };
             }
         }
         let tab_name = normalize_tab_name(name);
         let mut access = self.begin_page_access(&tab_name, granted_caps).await?;
-        let cookies = access
-            .client
-            .network_get_cookies(access.session_id.as_deref(), urls)
-            .await?;
+        let (page_url_before, origin_before) = {
+            let tab = self
+                .tabs
+                .get(&tab_name)
+                .ok_or_else(|| BrowserError::TabNotFound {
+                    tab_name: tab_name.clone(),
+                })?;
+            (tab.url.clone(), tab.origin.clone())
+        };
+        let cookies = match urls {
+            Some(list) if !list.is_empty() => {
+                access
+                    .client
+                    .network_get_cookies(access.session_id.as_deref(), Some(list))
+                    .await?
+            }
+            _ if origin_before.is_some() => {
+                let scoped_urls = [page_url_before];
+                access
+                    .client
+                    .network_get_cookies(access.session_id.as_deref(), Some(&scoped_urls))
+                    .await?
+            }
+            _ => Vec::new(),
+        };
         self.check_page_origin(&tab_name, granted_caps, &mut access)
             .await?;
         Ok(cookies)
@@ -213,9 +242,10 @@ impl BrowserSupervisor {
     }
 
     /// Export cookies + active origin `localStorage`/`sessionStorage` as [`BrowserStorageState`],
-    /// strictly gated behind explicit high-risk `SecretUse` authority (`R19`, `CS-54`, `CS-56`)
-    /// and optionally saving to a private `0o600` file inside `storage_state_dir` outside
-    /// `workspace_root`.
+    /// strictly gated behind explicit high-risk `SecretUse` authority (`R19`, `CS-54`, `CS-56`),
+    /// scoped to the verified main-frame document URL (never omitting CDP `urls` so cross-origin
+    /// subframe cookies cannot leak), rejecting any mid-export origin change, and optionally
+    /// saving to a private `0o600` file inside `storage_state_dir` outside `workspace_root`.
     pub async fn export_storage_state(
         &mut self,
         name: Option<&str>,
@@ -241,50 +271,71 @@ impl BrowserSupervisor {
 
         let tab_name = normalize_tab_name(name);
         let mut access = self.begin_page_access(&tab_name, granted_caps).await?;
-        let origin_before = self
-            .tabs
-            .get(&tab_name)
-            .ok_or_else(|| BrowserError::TabNotFound {
-                tab_name: tab_name.clone(),
-            })?
-            .origin
-            .clone();
+        let (page_url_before, origin_before) = {
+            let tab = self
+                .tabs
+                .get(&tab_name)
+                .ok_or_else(|| BrowserError::TabNotFound {
+                    tab_name: tab_name.clone(),
+                })?;
+            (tab.url.clone(), tab.origin.clone())
+        };
         self.config
             .policy
             .authorize_storage_state_export(origin_before.as_ref(), granted_caps)?;
 
-        let cookies = access
-            .client
-            .network_get_cookies(access.session_id.as_deref(), None)
-            .await?;
-        let origin_state = match access
-            .client
-            .call_in_isolated_world(
-                access.session_id.as_deref(),
-                ISOLATED_READ_STORAGE_FN,
-                vec![json!(MAX_STORAGE_ENTRIES_PER_AREA)],
-                true,
-            )
-            .await
-        {
-            Ok(reply) => reply
-                .pointer("/result/value")
-                .cloned()
-                .filter(|val| !val.is_null())
-                .and_then(|val| serde_json::from_value::<OriginStorageState>(val).ok()),
-            Err(BrowserError::CdpProtocol { .. }) => None,
-            Err(error) => return Err(error),
+        let (cookies, origin_state) = if origin_before.is_some() {
+            let scoped_urls = [page_url_before];
+            let cookies = access
+                .client
+                .network_get_cookies(access.session_id.as_deref(), Some(&scoped_urls))
+                .await?;
+            let origin_state = match access
+                .client
+                .call_in_isolated_world(
+                    access.session_id.as_deref(),
+                    ISOLATED_READ_STORAGE_FN,
+                    vec![json!(MAX_STORAGE_ENTRIES_PER_AREA)],
+                    true,
+                )
+                .await
+            {
+                Ok(reply) => reply
+                    .pointer("/result/value")
+                    .cloned()
+                    .filter(|val| !val.is_null())
+                    .and_then(|val| serde_json::from_value::<OriginStorageState>(val).ok()),
+                Err(BrowserError::CdpProtocol { .. }) => None,
+                Err(error) => return Err(error),
+            };
+            (cookies, origin_state)
+        } else {
+            (Vec::new(), None)
         };
         self.check_page_origin(&tab_name, granted_caps, &mut access)
             .await?;
-        let origin_after = self
-            .tabs
-            .get(&tab_name)
-            .ok_or_else(|| BrowserError::TabNotFound {
-                tab_name: tab_name.clone(),
-            })?
-            .origin
-            .clone();
+        let (page_url_after, origin_after) = {
+            let tab = self
+                .tabs
+                .get(&tab_name)
+                .ok_or_else(|| BrowserError::TabNotFound {
+                    tab_name: tab_name.clone(),
+                })?;
+            (tab.url.clone(), tab.origin.clone())
+        };
+        if origin_after != origin_before {
+            return Err(BrowserError::RedirectOriginDenied {
+                from_origin: origin_before
+                    .as_ref()
+                    .map_or("about:blank", NormalizedOrigin::as_str)
+                    .to_owned(),
+                to_url: origin_after
+                    .as_ref()
+                    .map_or(page_url_after.as_str(), NormalizedOrigin::as_str)
+                    .to_owned(),
+                reason: "tab origin changed during storage_state export".to_owned(),
+            });
+        }
         self.config
             .policy
             .authorize_storage_state_export(origin_after.as_ref(), granted_caps)?;

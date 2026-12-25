@@ -1,4 +1,4 @@
-//! Managed headless/headed Chromium/Chrome/Edge browser launcher (`[P1-15]`, RFC-0002 `CS-19`,
+//! Managed headless/headed Chromium/Chrome/Edge browser launcher (RFC-0002 `CS-19`,
 //! `CS-34`, `CS-37`, `CS-54`).
 //!
 //! Eliminates mandatory `OMS_BROWSER_CDP_URL` by locating an installed Chromium-family browser
@@ -182,14 +182,24 @@ impl ManagedBrowserLaunchConfig {
     }
 }
 
-/// Validate that a Chromium launch argument does not attempt to escape loopback CDP binding or
-/// isolated profile confinement (`CS-34`), blocking `--`, `-`, and Windows `/` switch prefixes
-/// accepted by Chromium's `base::CommandLine`.
-fn validate_extra_launch_arg(arg: &str) -> Result<(), BrowserError> {
-    let trimmed = arg.trim();
-    if trimmed.is_empty() || trimmed.bytes().any(|byte| byte < 0x20 || byte == 0x7F) {
+/// Validate that a Chromium launch argument does not contain control characters or
+/// leading/trailing whitespace and does not attempt to escape loopback CDP binding or isolated
+/// profile confinement (`CS-34`), blocking `--`, `-`, and Windows `/` switch prefixes accepted by
+/// Chromium's `base::CommandLine`.
+fn validate_extra_launch_arg(arg: &str) -> Result<&str, BrowserError> {
+    if arg.is_empty()
+        || arg.bytes().any(|byte| byte < 0x20 || byte == 0x7F)
+        || arg.chars().any(char::is_control)
+    {
         return Err(BrowserError::InvalidArgument(
             "managed browser launch arguments must be non-empty and free of control characters"
+                .to_owned(),
+        ));
+    }
+    let trimmed = arg.trim();
+    if trimmed.is_empty() || trimmed != arg {
+        return Err(BrowserError::InvalidArgument(
+            "managed browser launch arguments must not have leading or trailing whitespace"
                 .to_owned(),
         ));
     }
@@ -213,7 +223,7 @@ fn validate_extra_launch_arg(arg: &str) -> Result<(), BrowserError> {
             )));
         }
     }
-    Ok(())
+    Ok(trimmed)
 }
 
 /// Build the deterministic Chromium command-line argument vector for a managed launch.
@@ -227,8 +237,9 @@ pub fn build_managed_launch_args(
             config.extra_args.len()
         )));
     }
+    let mut validated_extra_args = Vec::with_capacity(config.extra_args.len());
     for extra in &config.extra_args {
-        validate_extra_launch_arg(extra)?;
+        validated_extra_args.push(validate_extra_launch_arg(extra)?.to_owned());
     }
 
     let safe_viewport = config.viewport.clamp_coordinate_safe();
@@ -264,7 +275,7 @@ pub fn build_managed_launch_args(
     if config.disable_sandbox {
         args.push("--no-sandbox".to_owned());
     }
-    args.extend(config.extra_args.iter().cloned());
+    args.extend(validated_extra_args);
     args.push("about:blank".to_owned());
     Ok(args)
 }
@@ -806,5 +817,43 @@ mod tests {
 
         drop(listener);
         drop(fs::remove_dir_all(&root));
+    }
+
+    #[test]
+    fn launch_args_reject_leading_trailing_control_characters_and_untrimmed_whitespace() {
+        let profile = PathBuf::from("/tmp/oms-isolated-profile");
+        for malformed in [
+            "",
+            "   ",
+            "\n--disable-gpu\r",
+            "\t--disable-gpu",
+            "--disable-gpu\t",
+            "\x0b--disable-gpu",
+            "--disable-gpu\x0c",
+            "--disable-gpu\n",
+            "\x00--disable-gpu",
+            "--disable-gpu\x7f",
+            "\u{0085}--disable-gpu",
+            "--disable-gpu\u{0085}",
+            " --disable-gpu",
+            "--disable-gpu ",
+            "\n--remote-debugging-port=9222\r",
+        ] {
+            let cfg =
+                ManagedBrowserLaunchConfig::default().with_extra_args(vec![malformed.to_owned()]);
+            assert!(
+                ManagedBrowserLauncher::build_launch_args(&cfg, &profile).is_err(),
+                "expected rejection for malformed launch arg {malformed:?}"
+            );
+        }
+
+        let valid_cfg = ManagedBrowserLaunchConfig::default().with_extra_args(vec![
+            "--disable-gpu".to_owned(),
+            "--user-agent=OMS Browser/1.0".to_owned(),
+        ]);
+        let built =
+            ManagedBrowserLauncher::build_launch_args(&valid_cfg, &profile).expect("valid args");
+        assert!(built.contains(&"--disable-gpu".to_owned()));
+        assert!(built.contains(&"--user-agent=OMS Browser/1.0".to_owned()));
     }
 }

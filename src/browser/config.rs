@@ -58,7 +58,7 @@ pub struct BrowserToolConfig {
     /// Whether callers may connect to loopback CDP relay URLs supplied at `open` time.
     pub allow_loopback_relay_override: bool,
     /// Automatically discover and spawn a managed local Chromium/Chrome/Edge instance on demand
-    /// when no explicit external CDP WebSocket URL is connected (`[P1-15]`).
+    /// when no explicit external CDP WebSocket URL is connected.
     #[serde(default)]
     pub auto_launch: bool,
     /// Launch parameters used when `auto_launch` spawns a managed browser.

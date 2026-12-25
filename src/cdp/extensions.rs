@@ -33,7 +33,8 @@ impl CdpClient {
         }
     }
 
-    /// `Network.getCookies` -> returns cookies matching `urls` (or the active page when omitted).
+    /// `Network.getCookies` -> returns cookies matching `urls` (or the active page and all of its
+    /// subframes when omitted).
     pub async fn network_get_cookies(
         &self,
         session_id: Option<&str>,

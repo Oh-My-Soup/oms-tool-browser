@@ -1,5 +1,5 @@
 //! Integration & security tests for `oms-tool-browser`
-//! (RFC-0001 v5 §4.2, §4.3, §4.4 Slot 3, §6.2, §7 Phase 3, B5).
+//! (RFC-0001 v5 §4.2, §4.3, §4.4 Slot 3, §6.2, B5).
 
 #![forbid(unsafe_code)]
 
