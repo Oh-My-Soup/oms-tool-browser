@@ -29,9 +29,11 @@ use oms_tool_browser::{
     BROWSER_STORAGE_STATE_SECRET_HANDLE, BROWSER_TOOL_ID, BrowserActionKind, BrowserEvaluateTool,
     BrowserMode, BrowserSecurityPolicy, BrowserSupervisor, BrowserTool, BrowserToolConfig,
     MAX_EVAL_EXPRESSION_BYTES, MAX_EVAL_RESULT_BYTES, MAX_STORAGE_STATE_FILE_BYTES,
-    MAX_STORAGE_VALUE_BYTES, ManagedBrowserLaunchConfig, ManagedBrowserLauncher, NormalizedOrigin,
-    REDACTED_VALUE, SubresourceRule, canonicalize_confinement_root, classify_browser_action,
+    MAX_STORAGE_VALUE_BYTES, NormalizedOrigin, REDACTED_VALUE, SubresourceRule,
+    canonicalize_confinement_root, classify_browser_action,
 };
+#[cfg(unix)]
+use oms_tool_browser::{ManagedBrowserLaunchConfig, ManagedBrowserLauncher};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;

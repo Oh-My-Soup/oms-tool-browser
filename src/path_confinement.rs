@@ -884,6 +884,7 @@ mod tests {
             .expect("disjoint non-git private dir must succeed");
         let written = write_confined_private_bytes(&valid, "sessions/portal.json", b"{\"ok\":1}")
             .expect("write private bytes");
+        assert!(written.starts_with(&valid));
         assert_eq!(
             read_confined_bytes_bounded(&valid, "sessions/portal.json", 1024).expect("read"),
             b"{\"ok\":1}"
