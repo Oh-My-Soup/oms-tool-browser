@@ -88,9 +88,9 @@ use oms_sdk::{RpcToolServer, SdkError, default_handshake_info};
 use oms_wire::{WireLimits, proto::HandshakeInfo};
 pub use path_confinement::{
     MAX_CONFINED_WRITE_BYTES, MAX_DOWNLOAD_FILENAME_LEN, MAX_UPLOAD_FILES,
-    canonicalize_confinement_root, resolve_confined_directory, resolve_confined_existing_file,
-    resolve_confined_upload_files, resolve_confined_write_path, sanitize_download_filename,
-    write_confined_bytes,
+    canonicalize_confinement_root, read_confined_bytes_bounded, resolve_confined_directory,
+    resolve_confined_existing_file, resolve_confined_upload_files, resolve_confined_write_path,
+    sanitize_download_filename, write_confined_bytes,
 };
 pub use policy::{
     BROWSER_EVAL_CAPABILITY_HANDLE, BROWSER_NAV_CAPABILITY_HANDLE, BrowserActionAuthority,
@@ -105,8 +105,9 @@ pub use screenshot::{
 pub use selectors::{BrowserSelector, MAX_IFRAME_DEPTH, MAX_SELECTOR_LEN, parse_browser_selector};
 pub use storage::{
     BrowserCookie, BrowserStorageState, MAX_COOKIES_PER_CALL, MAX_STORAGE_ENTRIES_PER_AREA,
-    MAX_STORAGE_ORIGINS, MAX_STORAGE_VALUE_BYTES, OriginStorageState, RedactedBrowserCookie,
-    StorageEntry, is_sensitive_cookie_name, redact_cookies_for_log, validate_cookies_for_policy,
+    MAX_STORAGE_ORIGINS, MAX_STORAGE_STATE_FILE_BYTES, MAX_STORAGE_VALUE_BYTES, OriginStorageState,
+    RedactedBrowserCookie, StorageEntry, is_sensitive_cookie_name, redact_cookies_for_log,
+    validate_cookies_for_policy, validate_storage_state_for_policy,
 };
 pub use telemetry::{
     ConsoleEntry, ConsoleLevel, ConsoleQuery, ConsoleRingBuffer, ConsoleSnapshot,

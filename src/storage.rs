@@ -4,12 +4,17 @@
 //! Raw cookie and web-storage values NEVER appear in [`fmt::Debug`], [`fmt::Display`], error
 //! messages, or log summaries.
 
-use std::fmt;
+use std::{fmt, net::Ipv6Addr};
 
 use oms_contracts::CapabilitySpec;
 use serde::{Deserialize, Serialize};
+use url::Url;
 
-use crate::{error::BrowserError, policy::BrowserSecurityPolicy, telemetry::REDACTED_VALUE};
+use crate::{
+    error::BrowserError,
+    policy::{BrowserSecurityPolicy, NormalizedOrigin},
+    telemetry::REDACTED_VALUE,
+};
 
 /// Maximum cookies accepted in a single set/import call (`CS-37`).
 pub const MAX_COOKIES_PER_CALL: usize = 512;
@@ -20,8 +25,11 @@ pub const MAX_STORAGE_ENTRIES_PER_AREA: usize = 1_000;
 /// Maximum storage origins imported in a single `storage_state` payload (`CS-37`).
 pub const MAX_STORAGE_ORIGINS: usize = 64;
 
-/// Maximum bytes for a single cookie or storage entry value (`CS-37`).
+/// Maximum bytes for a single cookie or storage entry name or value (`CS-37`).
 pub const MAX_STORAGE_VALUE_BYTES: usize = 64 * 1024;
+
+/// Maximum file size in bytes accepted when importing `storage_state` from disk (`CS-37`).
+pub const MAX_STORAGE_STATE_FILE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Sensitive cookie name patterns always flagged as high-sensitivity credentials.
 const SENSITIVE_COOKIE_FRAGMENTS: &[&str] = &[
@@ -211,8 +219,139 @@ impl BrowserStorageState {
     }
 }
 
-/// Validate a batch of cookies before sending them to CDP `Network.setCookies`, checking bounds
-/// and origin authorization without ever echoing cookie values in errors (`CS-34`, `CS-56`).
+fn format_host_for_url(host: &str) -> String {
+    if host.contains(':') && !(host.starts_with('[') && host.ends_with(']')) {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    }
+}
+
+/// Authorize a cookie target URL and enforce scheme / `secure` flag alignment (`R13`, `B5`, `CS-34`).
+///
+/// - Rejects opaque (`data:`) URLs for cookies.
+/// - Rejects `http://` URLs combined with `secure: true`.
+/// - When an `https://` URL is combined with `secure: false`, a browser transmits that cookie over
+///   plaintext `http://` too, so the corresponding `http://` origin MUST also be authorized.
+fn authorize_cookie_url(
+    cookie_name: &str,
+    raw_url: &str,
+    secure: bool,
+    policy: &BrowserSecurityPolicy,
+    granted_caps: &[CapabilitySpec],
+) -> Result<NormalizedOrigin, BrowserError> {
+    if raw_url.trim().is_empty() {
+        return Err(BrowserError::InvalidArgument(format!(
+            "cookie `{cookie_name}` has an empty `url`"
+        )));
+    }
+    let (Some(origin), _) = policy.authorize_initial_navigation(raw_url, granted_caps)? else {
+        return Err(BrowserError::InvalidArgument(format!(
+            "cookie `{cookie_name}` cannot target an opaque `data:` URL"
+        )));
+    };
+    if origin.scheme() == "http" && secure {
+        return Err(BrowserError::InvalidArgument(format!(
+            "cookie `{cookie_name}` cannot set `secure: true` for non-HTTPS URL `{}`",
+            origin.as_str()
+        )));
+    }
+    if origin.scheme() == "https" && !secure {
+        let http_counterpart = format!("http://{}/", format_host_for_url(origin.host()));
+        policy.authorize_initial_navigation(&http_counterpart, granted_caps)?;
+    }
+    Ok(origin)
+}
+
+/// Authorize a cookie `domain` independently, rejecting leading-dot wildcard subdomain cookies
+/// (since `BrowserSecurityPolicy` grants exact origins only) and host/port/path smuggling
+/// (`R13`, `B5`, `CS-34`).
+fn authorize_cookie_domain(
+    cookie_name: &str,
+    raw_domain: &str,
+    secure: bool,
+    policy: &BrowserSecurityPolicy,
+    granted_caps: &[CapabilitySpec],
+) -> Result<NormalizedOrigin, BrowserError> {
+    if raw_domain.is_empty() || raw_domain != raw_domain.trim() {
+        return Err(BrowserError::InvalidArgument(format!(
+            "cookie `{cookie_name}` has an empty or untrimmed `domain`"
+        )));
+    }
+    if raw_domain
+        .bytes()
+        .any(|byte| byte < 0x20 || byte == 0x7F || byte.is_ascii_whitespace())
+        || raw_domain.contains(['/', '\\', '?', '#', '@'])
+    {
+        return Err(BrowserError::InvalidArgument(format!(
+            "cookie `{cookie_name}` has an invalid `domain`"
+        )));
+    }
+    if let Some(stripped) = raw_domain.strip_prefix('.') {
+        let base = stripped.trim_start_matches('.');
+        if base.is_empty() {
+            return Err(BrowserError::InvalidArgument(format!(
+                "cookie `{cookie_name}` has an invalid wildcard `domain`"
+            )));
+        }
+        return Err(BrowserError::OriginNotGranted {
+            origin: format!("*.{base}"),
+            url: raw_domain.to_owned(),
+        });
+    }
+    if raw_domain.ends_with('.') || raw_domain.contains("..") {
+        return Err(BrowserError::InvalidArgument(format!(
+            "cookie `{cookie_name}` has a malformed `domain` `{raw_domain}`"
+        )));
+    }
+
+    let host_for_url = if raw_domain.contains(':') {
+        let bare = raw_domain
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+            .unwrap_or(raw_domain);
+        let parsed_v6 = bare.parse::<Ipv6Addr>().map_err(|_| {
+            BrowserError::InvalidArgument(format!(
+                "cookie `{cookie_name}` `domain` must not include a port or invalid IPv6 literal"
+            ))
+        })?;
+        format!("[{parsed_v6}]")
+    } else {
+        raw_domain.to_owned()
+    };
+
+    let scheme = if secure { "https" } else { "http" };
+    let synthetic_url = format!("{scheme}://{host_for_url}/");
+    let parsed = Url::parse(&synthetic_url).map_err(|_| {
+        BrowserError::InvalidArgument(format!(
+            "cookie `{cookie_name}` has a malformed `domain` `{raw_domain}`"
+        ))
+    })?;
+    if parsed.port().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.path() != "/"
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(BrowserError::InvalidArgument(format!(
+            "cookie `{cookie_name}` `domain` must be a bare host without port, path, or credentials"
+        )));
+    }
+
+    let (Some(origin), _) = policy.authorize_initial_navigation(&synthetic_url, granted_caps)?
+    else {
+        return Err(BrowserError::InvalidArgument(format!(
+            "cookie `{cookie_name}` `domain` could not be resolved to an HTTP(S) origin"
+        )));
+    };
+    Ok(origin)
+}
+
+/// Validate a batch of cookies before sending them to CDP `Network.setCookies`, checking bounds,
+/// independent `url` and `domain` authorization, exact-host alignment (no wildcard parent domains),
+/// and scheme/`secure` alignment without ever echoing cookie values in errors (`R13`, `B5`,
+/// `CS-34`, `CS-56`).
 pub fn validate_cookies_for_policy(
     cookies: &[BrowserCookie],
     fallback_url: Option<&str>,
@@ -232,6 +371,7 @@ pub fn validate_cookies_for_policy(
     }
     for (idx, cookie) in cookies.iter().enumerate() {
         if cookie.name.trim().is_empty()
+            || cookie.name.len() > MAX_STORAGE_VALUE_BYTES
             || cookie.name.bytes().any(|byte| byte < 0x20 || byte == 0x7F)
         {
             return Err(BrowserError::InvalidArgument(format!(
@@ -244,6 +384,24 @@ pub fn validate_cookies_for_policy(
                 cookie.name
             )));
         }
+        if let Some(path) = cookie.path.as_deref() {
+            if path.len() > MAX_STORAGE_VALUE_BYTES
+                || path.bytes().any(|byte| byte < 0x20 || byte == 0x7F)
+            {
+                return Err(BrowserError::InvalidArgument(format!(
+                    "cookie `{}` has an invalid path",
+                    cookie.name
+                )));
+            }
+        }
+        if let Some(expires) = cookie.expires {
+            if !expires.is_finite() {
+                return Err(BrowserError::InvalidArgument(format!(
+                    "cookie `{}` has a non-finite expiration timestamp",
+                    cookie.name
+                )));
+            }
+        }
         if let Some(same_site) = cookie.same_site.as_deref() {
             if !matches!(same_site, "Strict" | "Lax" | "None") {
                 return Err(BrowserError::InvalidArgument(format!(
@@ -252,21 +410,107 @@ pub fn validate_cookies_for_policy(
                 )));
             }
         }
-        let target_url = if let Some(url) = cookie.url.as_deref() {
-            url.to_owned()
-        } else if let Some(domain) = cookie.domain.as_deref() {
-            let host = domain.trim().trim_start_matches('.');
-            let scheme = if cookie.secure { "https" } else { "http" };
-            format!("{scheme}://{host}/")
-        } else if let Some(page_url) = fallback_url {
-            page_url.to_owned()
+
+        let url_origin = if let Some(raw_url) = cookie.url.as_deref() {
+            Some(authorize_cookie_url(
+                &cookie.name,
+                raw_url,
+                cookie.secure,
+                policy,
+                granted_caps,
+            )?)
         } else {
+            None
+        };
+        let domain_origin = if let Some(raw_domain) = cookie.domain.as_deref() {
+            Some(authorize_cookie_domain(
+                &cookie.name,
+                raw_domain,
+                cookie.secure,
+                policy,
+                granted_caps,
+            )?)
+        } else {
+            None
+        };
+
+        match (url_origin, domain_origin) {
+            (Some(url_orig), Some(dom_orig)) => {
+                if dom_orig.host() != url_orig.host() {
+                    return Err(BrowserError::InvalidArgument(format!(
+                        "cookie `{}` domain `{}` does not match URL host `{}`",
+                        cookie.name,
+                        dom_orig.host(),
+                        url_orig.host()
+                    )));
+                }
+            }
+            (None, None) => {
+                let page_url = fallback_url.ok_or_else(|| {
+                    BrowserError::InvalidArgument(format!(
+                        "cookie `{}` requires `url` or `domain` when no page URL is loaded",
+                        cookie.name
+                    ))
+                })?;
+                authorize_cookie_url(&cookie.name, page_url, cookie.secure, policy, granted_caps)?;
+            }
+            (Some(_), None) | (None, Some(_)) => {}
+        }
+    }
+    Ok(())
+}
+
+/// Validate a [`BrowserStorageState`] batch before importing cookies or Web Storage entries,
+/// enforcing origin/entry count caps, [`MAX_STORAGE_VALUE_BYTES`] on every key and value, and
+/// origin authorization without echoing secret values in errors (`CS-34`, `CS-37`, `CS-56`).
+pub fn validate_storage_state_for_policy(
+    state: &BrowserStorageState,
+    fallback_url: Option<&str>,
+    policy: &BrowserSecurityPolicy,
+    granted_caps: &[CapabilitySpec],
+) -> Result<(), BrowserError> {
+    if state.origins.len() > MAX_STORAGE_ORIGINS {
+        return Err(BrowserError::InvalidArgument(format!(
+            "storage_state origin count ({}) exceeds maximum {MAX_STORAGE_ORIGINS}",
+            state.origins.len()
+        )));
+    }
+    if !state.cookies.is_empty() {
+        validate_cookies_for_policy(&state.cookies, fallback_url, policy, granted_caps)?;
+    }
+    for origin_block in &state.origins {
+        if origin_block.local_storage.len() > MAX_STORAGE_ENTRIES_PER_AREA
+            || origin_block.session_storage.len() > MAX_STORAGE_ENTRIES_PER_AREA
+        {
             return Err(BrowserError::InvalidArgument(format!(
-                "cookie `{}` requires `url` or `domain` when no page URL is loaded",
-                cookie.name
+                "storage_state entries exceed maximum of {MAX_STORAGE_ENTRIES_PER_AREA}"
+            )));
+        }
+        for (area, entries) in [
+            ("local_storage", &origin_block.local_storage),
+            ("session_storage", &origin_block.session_storage),
+        ] {
+            for (idx, entry) in entries.iter().enumerate() {
+                if entry.name.len() > MAX_STORAGE_VALUE_BYTES {
+                    return Err(BrowserError::InvalidArgument(format!(
+                        "storage_state {area} entry name at index {idx} exceeds maximum of {MAX_STORAGE_VALUE_BYTES} bytes"
+                    )));
+                }
+                if entry.value.len() > MAX_STORAGE_VALUE_BYTES {
+                    return Err(BrowserError::InvalidArgument(format!(
+                        "storage_state {area} entry value at index {idx} exceeds maximum of {MAX_STORAGE_VALUE_BYTES} bytes"
+                    )));
+                }
+            }
+        }
+        let (Some(_), _) =
+            policy.authorize_initial_navigation(&origin_block.origin, granted_caps)?
+        else {
+            return Err(BrowserError::InvalidArgument(format!(
+                "storage_state origin `{}` must be an HTTP(S) origin",
+                origin_block.origin
             )));
         };
-        policy.authorize_initial_navigation(&target_url, granted_caps)?;
     }
     Ok(())
 }
@@ -317,6 +561,26 @@ pub(crate) const ISOLATED_WRITE_STORAGE_FN: &str = r#"function (payload) {
 mod tests {
     use super::*;
 
+    fn portal_https_policy() -> BrowserSecurityPolicy {
+        BrowserSecurityPolicy::new()
+            .with_allowed_origin("https://portal.example.com")
+            .expect("valid origin")
+    }
+
+    fn base_cookie() -> BrowserCookie {
+        BrowserCookie {
+            name: "session_token".to_owned(),
+            value: "secret-value".to_owned(),
+            domain: None,
+            path: Some("/".to_owned()),
+            url: None,
+            expires: None,
+            http_only: true,
+            secure: true,
+            same_site: Some("Strict".to_owned()),
+        }
+    }
+
     #[test]
     fn cookie_and_storage_debug_display_and_redaction_never_leak_values() {
         let cookie = BrowserCookie {
@@ -356,5 +620,128 @@ mod tests {
         assert!(!summary_json.contains("super-secret-payload"));
         assert!(!summary_json.contains("raw-jwt-value"));
         assert!(summary_json.contains(REDACTED_VALUE));
+    }
+
+    #[test]
+    fn cookie_policy_validates_url_and_domain_independently_rejects_wildcards_and_enforces_secure()
+    {
+        let policy = portal_https_policy();
+
+        // Exact authorized HTTPS URL + matching exact domain + secure=true succeeds.
+        let mut valid_both = base_cookie();
+        valid_both.url = Some("https://portal.example.com/dashboard".to_owned());
+        valid_both.domain = Some("portal.example.com".to_owned());
+        validate_cookies_for_policy(&[valid_both], None, &policy, &[])
+            .expect("matching exact url and domain must succeed");
+
+        // Exact authorized domain alone + secure=true succeeds.
+        let mut valid_domain = base_cookie();
+        valid_domain.domain = Some("portal.example.com".to_owned());
+        validate_cookies_for_policy(&[valid_domain], None, &policy, &[])
+            .expect("exact authorized domain must succeed");
+
+        // Bypass 1: authorized url + ungranted or wildcard parent domain MUST fail closed!
+        for bad_domain in [".example.com", ".evil.example.net", ".portal.example.com"] {
+            let mut cookie = base_cookie();
+            cookie.url = Some("https://portal.example.com/".to_owned());
+            cookie.domain = Some(bad_domain.to_owned());
+            let err = validate_cookies_for_policy(&[cookie], None, &policy, &[])
+                .expect_err("wildcard domain with authorized url must be denied");
+            assert!(
+                matches!(err, BrowserError::OriginNotGranted { .. }),
+                "expected OriginNotGranted for `{bad_domain}`, got {err:?}"
+            );
+        }
+
+        // Bypass 2: authorized url + ungranted bare domain MUST fail closed!
+        let mut mismatched_ungranted = base_cookie();
+        mismatched_ungranted.url = Some("https://portal.example.com/".to_owned());
+        mismatched_ungranted.domain = Some("evil.example.net".to_owned());
+        assert!(matches!(
+            validate_cookies_for_policy(&[mismatched_ungranted], None, &policy, &[]),
+            Err(BrowserError::OriginNotGranted { .. })
+        ));
+
+        // Bypass 3: parent domain mismatch even when both origins are granted MUST fail closed!
+        let dual_policy = portal_https_policy()
+            .with_allowed_origin("https://example.com")
+            .expect("parent origin");
+        let mut parent_mismatch = base_cookie();
+        parent_mismatch.url = Some("https://portal.example.com/".to_owned());
+        parent_mismatch.domain = Some("example.com".to_owned());
+        assert!(matches!(
+            validate_cookies_for_policy(&[parent_mismatch], None, &dual_policy, &[]),
+            Err(BrowserError::InvalidArgument(_))
+        ));
+
+        // Bypass 4: wildcard leading-dot domain alone MUST fail closed even when apex is granted!
+        let mut wildcard_only = base_cookie();
+        wildcard_only.domain = Some(".example.com".to_owned());
+        assert!(matches!(
+            validate_cookies_for_policy(&[wildcard_only], None, &dual_policy, &[]),
+            Err(BrowserError::OriginNotGranted { .. })
+        ));
+
+        // Bypass 5: https:// URL with secure=false requires http:// origin authorization!
+        let mut insecure_on_https = base_cookie();
+        insecure_on_https.url = Some("https://portal.example.com/".to_owned());
+        insecure_on_https.secure = false;
+        assert!(matches!(
+            validate_cookies_for_policy(&[insecure_on_https.clone()], None, &policy, &[]),
+            Err(BrowserError::OriginNotGranted { .. })
+        ));
+
+        // When http:// IS also explicitly granted, non-secure cookie is permitted.
+        let both_schemes = portal_https_policy()
+            .with_allowed_origin("http://portal.example.com")
+            .expect("http origin");
+        validate_cookies_for_policy(&[insecure_on_https], None, &both_schemes, &[])
+            .expect("https + secure=false allowed when http origin is also granted");
+
+        // Bypass 6: http:// URL with secure=true MUST fail closed!
+        let mut secure_on_http = base_cookie();
+        secure_on_http.url = Some("http://portal.example.com/".to_owned());
+        secure_on_http.secure = true;
+        assert!(matches!(
+            validate_cookies_for_policy(&[secure_on_http], None, &both_schemes, &[]),
+            Err(BrowserError::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn storage_state_validation_enforces_entry_name_and_value_byte_bounds_without_leaking_values() {
+        let policy = portal_https_policy();
+        let oversized_secret = format!("SECRET-{}", "x".repeat(MAX_STORAGE_VALUE_BYTES));
+
+        let big_val_state = BrowserStorageState {
+            cookies: Vec::new(),
+            origins: vec![OriginStorageState {
+                origin: "https://portal.example.com".to_owned(),
+                local_storage: vec![StorageEntry {
+                    name: "token".to_owned(),
+                    value: oversized_secret.clone(),
+                }],
+                session_storage: Vec::new(),
+            }],
+        };
+        let err = validate_storage_state_for_policy(&big_val_state, None, &policy, &[])
+            .expect_err("oversized local_storage value must be rejected");
+        assert!(matches!(err, BrowserError::InvalidArgument(_)));
+        assert!(!err.to_string().contains("SECRET-"));
+
+        let big_name_state = BrowserStorageState {
+            cookies: Vec::new(),
+            origins: vec![OriginStorageState {
+                origin: "https://portal.example.com".to_owned(),
+                local_storage: Vec::new(),
+                session_storage: vec![StorageEntry {
+                    name: "k".repeat(MAX_STORAGE_VALUE_BYTES + 1),
+                    value: "ok".to_owned(),
+                }],
+            }],
+        };
+        let name_err = validate_storage_state_for_policy(&big_name_state, None, &policy, &[])
+            .expect_err("oversized session_storage key must be rejected");
+        assert!(matches!(name_err, BrowserError::InvalidArgument(_)));
     }
 }

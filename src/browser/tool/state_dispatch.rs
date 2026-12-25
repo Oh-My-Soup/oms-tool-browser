@@ -1,8 +1,6 @@
 //! Telemetry, cookies, `storage_state`, downloads, dialog, and snapshot-diff dispatch helpers for
 //! [`BrowserTool`](super::BrowserTool).
 
-use std::fs;
-
 use oms_contracts::{CapabilitySpec, ContentBlock, ToolOutput};
 use oms_sdk::SdkError;
 use serde_json::{Value, json};
@@ -12,8 +10,8 @@ use crate::{
     aria::AriaSnapshotOptions,
     aria_diff::AriaSnapshotDiffResult,
     browser::BrowserSupervisor,
-    path_confinement::resolve_confined_existing_file,
-    storage::{BrowserStorageState, redact_cookies_for_log},
+    path_confinement::read_confined_bytes_bounded,
+    storage::{BrowserStorageState, MAX_STORAGE_STATE_FILE_BYTES, redact_cookies_for_log},
 };
 
 pub(super) async fn run_snapshot_diff(
@@ -77,18 +75,10 @@ pub(super) async fn run_cookies_action(
                 redacted.len(),
                 names.join(", ")
             );
-            let mut details = json!({
+            let details = json!({
                 "cookie_count": redacted.len(),
                 "cookies": redacted,
             });
-            if input.include_values == Some(true) {
-                if let Some(obj) = details.as_object_mut() {
-                    obj.insert(
-                        "raw_cookies".to_owned(),
-                        serde_json::to_value(&cookies).unwrap_or(Value::Null),
-                    );
-                }
-            }
             Ok(ToolOutput {
                 content_blocks: vec![ContentBlock::Text { text }],
                 details_json: details,
@@ -159,20 +149,12 @@ pub(super) async fn run_storage_state_action(
                 state.cookies.len(),
                 state.origins.len()
             );
-            let mut details = json!({
+            let details = json!({
                 "cookie_count": state.cookies.len(),
                 "origin_count": state.origins.len(),
                 "saved_path": saved_path,
                 "summary": state.redacted_summary(),
             });
-            if input.include_values == Some(true) {
-                if let Some(obj) = details.as_object_mut() {
-                    obj.insert(
-                        "storage_state".to_owned(),
-                        serde_json::to_value(&state).unwrap_or(Value::Null),
-                    );
-                }
-            }
             Ok(ToolOutput {
                 content_blocks: vec![ContentBlock::Text { text }],
                 details_json: details,
@@ -190,10 +172,7 @@ pub(super) async fn run_storage_state_action(
                             .to_owned(),
                     )
                 })?;
-                let file_path = resolve_confined_existing_file(root, path)?;
-                let raw = fs::read(&file_path).map_err(|error| {
-                    SdkError::InvalidArgument(format!("failed reading storage_state file: {error}"))
-                })?;
+                let raw = read_confined_bytes_bounded(root, path, MAX_STORAGE_STATE_FILE_BYTES)?;
                 serde_json::from_slice::<BrowserStorageState>(&raw).map_err(|error| {
                     SdkError::InvalidArgument(format!("invalid storage_state JSON: {error}"))
                 })?

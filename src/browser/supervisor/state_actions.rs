@@ -13,8 +13,8 @@ use crate::{
     path_confinement::{resolve_confined_directory, write_confined_bytes},
     storage::{
         BrowserCookie, BrowserStorageState, ISOLATED_READ_STORAGE_FN, ISOLATED_WRITE_STORAGE_FN,
-        MAX_STORAGE_ENTRIES_PER_AREA, MAX_STORAGE_ORIGINS, OriginStorageState,
-        validate_cookies_for_policy,
+        MAX_STORAGE_ENTRIES_PER_AREA, OriginStorageState, validate_cookies_for_policy,
+        validate_storage_state_for_policy,
     },
     telemetry::{
         ConsoleQuery, ConsoleSnapshot, DialogPolicy, DialogState, NetworkQuery, NetworkSnapshot,
@@ -269,12 +269,6 @@ impl BrowserSupervisor {
         clear_existing_storage: bool,
         granted_caps: &[CapabilitySpec],
     ) -> Result<Value, BrowserError> {
-        if state.origins.len() > MAX_STORAGE_ORIGINS {
-            return Err(BrowserError::InvalidArgument(format!(
-                "storage_state origin count ({}) exceeds maximum {MAX_STORAGE_ORIGINS}",
-                state.origins.len()
-            )));
-        }
         let tab_name = normalize_tab_name(name);
         let (page_url, current_origin) = {
             let tab = self
@@ -290,26 +284,7 @@ impl BrowserSupervisor {
         };
         let fallback = (page_url != "about:blank").then_some(page_url.as_str());
 
-        if !state.cookies.is_empty() {
-            validate_cookies_for_policy(
-                &state.cookies,
-                fallback,
-                &self.config.policy,
-                granted_caps,
-            )?;
-        }
-        for origin_block in &state.origins {
-            if origin_block.local_storage.len() > MAX_STORAGE_ENTRIES_PER_AREA
-                || origin_block.session_storage.len() > MAX_STORAGE_ENTRIES_PER_AREA
-            {
-                return Err(BrowserError::InvalidArgument(format!(
-                    "storage_state entries exceed maximum of {MAX_STORAGE_ENTRIES_PER_AREA}"
-                )));
-            }
-            self.config
-                .policy
-                .authorize_initial_navigation(&origin_block.origin, granted_caps)?;
-        }
+        validate_storage_state_for_policy(state, fallback, &self.config.policy, granted_caps)?;
 
         let mut access = self.begin_page_access(&tab_name, granted_caps).await?;
         if !state.cookies.is_empty() {

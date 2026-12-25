@@ -1,15 +1,32 @@
-//! Workspace and download path confinement (RFC-0002 `CS-34`, `CS-37`).
+//! Workspace and download path confinement (RFC-0002 `CS-19`, `CS-34`, `CS-37`).
 //!
-//! Ensures file uploads, screenshot saves, HAR/trace exports, and download directories stay
-//! strictly inside an explicitly configured root directory and cannot escape via `..`,
-//! absolute paths outside the root, Windows alternate data streams, or symlinks.
+//! Ensures file uploads, screenshot saves, HAR/trace/storage exports, storage imports, and
+//! browser download directories stay strictly inside an explicitly configured root directory and
+//! cannot escape via `..`, absolute paths outside the root, Windows alternate data streams (`:`),
+//! trailing dots/spaces, reserved Windows device names, reserved metadata directories (`.git`,
+//! `.oms`, `.oms-*`), or symlinks.
+//!
+//! # RFC-0002 `CS-19` Justification
+//! All regular-file reads and atomic writes route through [`oms_platform_fs_safe::ConfinedRoot`]
+//! (`openat2`/`O_NOFOLLOW`/`NtCreateFile`), and all path containment checks route through
+//! [`oms_platform_fs_safe::WorkspaceBoundary`]. Direct OS path resolution is required only
+//! because Chromium's CDP (`DOM.setFileInputFiles`, `Browser.setDownloadBehavior`) accepts OS
+//! filesystem paths rather than OMS host capability handles (RFC-0002 §4.4.2). The single narrow
+//! `std::fs::create_dir` call in [`resolve_confined_directory`] creates one validated portable
+//! segment at a time beneath a [`ConfinedRoot`]-verified parent and immediately re-verifies the
+//! created entry via [`ConfinedRoot::stat_entry`], because `ConfinedRoot` does not currently
+//! expose a public directory-creation helper.
 
 use std::{
-    fs,
-    path::{Component, Path, PathBuf},
+    env, fs, io,
+    path::{Path, PathBuf},
 };
 
 use oms_contracts::RelativeResourcePath;
+use oms_platform_fs_safe::{
+    ConfinedRoot, EntryKind, FsSafeError, WorkspaceBoundary, is_reserved_metadata_component,
+    names::is_portable_name, slash_text, validate_relative_path,
+};
 
 use crate::error::BrowserError;
 
@@ -22,139 +39,233 @@ pub const MAX_CONFINED_WRITE_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum sanitized download filename byte length.
 pub const MAX_DOWNLOAD_FILENAME_LEN: usize = 200;
 
-/// Canonicalize a configured confinement root directory, failing closed if missing or not a directory.
-pub fn canonicalize_confinement_root(root: &Path) -> Result<PathBuf, BrowserError> {
-    let canonical = fs::canonicalize(root).map_err(|error| {
+fn make_absolute_root(root: &Path) -> Result<PathBuf, BrowserError> {
+    if root.is_absolute() {
+        Ok(root.to_path_buf())
+    } else {
+        env::current_dir()
+            .map(|cwd| cwd.join(root))
+            .map_err(|error| {
+                BrowserError::InvalidArgument(format!(
+                    "confinement root `{}` could not be resolved against cwd: {error}",
+                    root.display()
+                ))
+            })
+    }
+}
+
+fn join_relative_segments(canonical_root: &Path, rel_str: &str) -> PathBuf {
+    let mut joined = canonical_root.to_path_buf();
+    for segment in rel_str.split('/').filter(|seg| !seg.is_empty()) {
+        joined.push(segment);
+    }
+    joined
+}
+
+fn validate_confined_relative_str(
+    rel_str: &str,
+    original_raw: &str,
+) -> Result<String, BrowserError> {
+    let relative = RelativeResourcePath::parse(rel_str).map_err(|error| {
         BrowserError::InvalidArgument(format!(
-            "confinement root `{}` is unavailable: {error}",
+            "invalid confined relative path `{original_raw}`: {error}"
+        ))
+    })?;
+    let components = validate_relative_path(relative.as_str()).map_err(|error| {
+        BrowserError::InvalidArgument(format!(
+            "invalid confined relative path `{original_raw}`: {error}"
+        ))
+    })?;
+    for component in &components {
+        if !is_portable_name(component) {
+            return Err(BrowserError::InvalidArgument(format!(
+                "path `{original_raw}` contains forbidden non-portable or ADS component `{component}`"
+            )));
+        }
+    }
+    Ok(relative.as_str().to_owned())
+}
+
+fn reject_reserved_metadata_components(rel_str: &str, raw_path: &str) -> Result<(), BrowserError> {
+    if rel_str
+        .split('/')
+        .filter(|seg| !seg.is_empty())
+        .any(is_reserved_metadata_component)
+    {
+        return Err(BrowserError::InvalidArgument(format!(
+            "path `{raw_path}` targets a reserved metadata directory"
+        )));
+    }
+    Ok(())
+}
+
+/// Canonicalize a configured confinement root directory, failing closed if missing, a symlink,
+/// or not a directory.
+pub fn canonicalize_confinement_root(root: &Path) -> Result<PathBuf, BrowserError> {
+    let abs_root = make_absolute_root(root)?;
+    let boundary = WorkspaceBoundary::new(&abs_root).map_err(|error| {
+        BrowserError::InvalidArgument(format!(
+            "confinement root `{}` is invalid: {error}",
             root.display()
         ))
     })?;
-    if !canonical.is_dir() {
-        return Err(BrowserError::InvalidArgument(format!(
-            "confinement root `{}` is not a directory",
+    let canonical = boundary
+        .canonical_root()
+        .ok_or_else(|| {
+            BrowserError::InvalidArgument(format!(
+                "confinement root `{}` is unavailable",
+                root.display()
+            ))
+        })?
+        .into_owned();
+    let _ = ConfinedRoot::open(&canonical).map_err(|error| {
+        BrowserError::InvalidArgument(format!(
+            "confinement root `{}` is not an accessible directory: {error}",
             root.display()
-        )));
-    }
+        ))
+    })?;
     Ok(canonical)
 }
 
-/// Convert a caller-supplied path into a candidate path anchored under `canonical_root`,
-/// rejecting control characters, traversal (`..`), and escapes outside `canonical_root`.
-fn resolve_lexical_candidate(
-    canonical_root: &Path,
+/// Resolve a caller-supplied relative or absolute path strictly inside `root`, returning
+/// `(canonical_root, validated_slash_relative_path)`.
+///
+/// Rejects control characters, traversal (`..`), escapes outside `root`, symlinks escaping `root`,
+/// Windows alternate data streams (`:`), trailing dots/spaces, and reserved Windows device names
+/// identically for both relative and absolute paths across all platforms (`CS-34`).
+fn resolve_confined_relative(
+    root: &Path,
     raw_path: &str,
     allow_root: bool,
-) -> Result<PathBuf, BrowserError> {
-    let trimmed = raw_path.trim();
-    if trimmed.is_empty() {
+) -> Result<(PathBuf, String), BrowserError> {
+    let abs_root = make_absolute_root(root)?;
+    let boundary = WorkspaceBoundary::new(&abs_root).map_err(|error| {
+        BrowserError::InvalidArgument(format!(
+            "confinement root `{}` is invalid: {error}",
+            root.display()
+        ))
+    })?;
+    let canonical_root = canonicalize_confinement_root(root)?;
+
+    if raw_path.is_empty() {
         return if allow_root {
-            Ok(canonical_root.to_path_buf())
+            Ok((canonical_root, String::new()))
         } else {
             Err(BrowserError::InvalidArgument(
                 "file path must not be empty".to_owned(),
             ))
         };
     }
-    if trimmed.bytes().any(|byte| byte < 0x20 || byte == 0x7F) {
+    if raw_path.trim().is_empty() {
+        return Err(BrowserError::InvalidArgument(
+            "file path must not be whitespace-only".to_owned(),
+        ));
+    }
+    if raw_path.bytes().any(|byte| byte < 0x20 || byte == 0x7F) {
         return Err(BrowserError::InvalidArgument(
             "file path must not contain NUL or control characters".to_owned(),
         ));
     }
-
-    let as_path = Path::new(trimmed);
-    if as_path.is_absolute() {
-        // Reject any `..` segments lexically before touching the filesystem.
-        for component in as_path.components() {
-            if matches!(component, Component::ParentDir) {
-                return Err(BrowserError::InvalidArgument(
-                    "path traversal (`..`) is forbidden".to_owned(),
-                ));
-            }
-        }
-        if let Ok(rel) = as_path.strip_prefix(canonical_root) {
-            return Ok(canonical_root.join(rel));
-        }
-        // Check if an existing ancestor resolves under `canonical_root` (handles symlinks in temp roots
-        // such as `/var` -> `/private/var` on macOS).
-        if let Ok(canon_existing) = canonicalize_longest_existing_prefix(as_path) {
-            if canon_existing.starts_with(canonical_root) {
-                return Ok(canon_existing);
-            }
-        }
-        return Err(BrowserError::InvalidArgument(format!(
-            "path `{trimmed}` escapes confined workspace root"
-        )));
+    if raw_path.starts_with('~') {
+        return Err(BrowserError::InvalidArgument(
+            "home-directory paths are outside confined workspace root".to_owned(),
+        ));
     }
 
-    let normalized = trimmed.replace('\\', "/");
-    let relative = RelativeResourcePath::parse(&normalized).map_err(|error| {
-        BrowserError::InvalidArgument(format!(
-            "invalid confined relative path `{trimmed}`: {error}"
-        ))
-    })?;
-    if relative.is_root() && !allow_root {
+    let as_path = Path::new(raw_path);
+    if as_path.is_absolute() {
+        let contained = boundary.resolve(as_path).map_err(|error| {
+            BrowserError::InvalidArgument(format!(
+                "path `{raw_path}` escapes or violates confined workspace root: {error}"
+            ))
+        })?;
+        let rel_str = slash_text(&contained.relative).ok_or_else(|| {
+            BrowserError::InvalidArgument(format!(
+                "path `{raw_path}` is not valid UTF-8 inside confined workspace root"
+            ))
+        })?;
+        if rel_str.is_empty() {
+            return if allow_root {
+                Ok((canonical_root, String::new()))
+            } else {
+                Err(BrowserError::InvalidArgument(
+                    "file path must name a file inside the workspace root".to_owned(),
+                ))
+            };
+        }
+        let validated = validate_confined_relative_str(&rel_str, raw_path)?;
+        return Ok((canonical_root, validated));
+    }
+
+    let normalized = if cfg!(windows) {
+        raw_path.replace('\\', "/")
+    } else {
+        raw_path.to_owned()
+    };
+    let validated = validate_confined_relative_str(&normalized, raw_path)?;
+    if validated.is_empty() && !allow_root {
         return Err(BrowserError::InvalidArgument(
             "file path must name a file inside the workspace root".to_owned(),
         ));
     }
-    let mut joined = canonical_root.to_path_buf();
-    for segment in relative.segments() {
-        joined.push(segment);
-    }
-    Ok(joined)
-}
-
-/// Canonicalize the longest existing prefix of `path` and re-append any non-existing tail segments.
-fn canonicalize_longest_existing_prefix(path: &Path) -> Result<PathBuf, std::io::Error> {
-    let mut current = path.to_path_buf();
-    let mut tail = Vec::new();
-    loop {
-        if current.exists() {
-            let mut canonical = fs::canonicalize(&current)?;
-            for segment in tail.into_iter().rev() {
-                canonical.push(segment);
-            }
-            return Ok(canonical);
-        }
-        let Some(name) = current.file_name() else {
-            return fs::canonicalize(path);
-        };
-        tail.push(name.to_os_string());
-        if !current.pop() {
-            return fs::canonicalize(path);
-        }
-    }
+    Ok((canonical_root, validated))
 }
 
 /// Resolve an existing regular file strictly inside `workspace_root` (for `upload_file`).
 ///
-/// Fails closed on traversal, missing files, directories, and symlinks pointing outside the root.
+/// Uses [`ConfinedRoot::open_file_readonly`] (`openat2`/`O_NOFOLLOW`/`NtCreateFile`) to fail
+/// closed on traversal, ADS/trailing-dot/space names, missing files, directories, FIFOs, and
+/// symlinks (`CS-19`, `CS-34`).
 pub fn resolve_confined_existing_file(
     workspace_root: &Path,
     raw_path: &str,
 ) -> Result<PathBuf, BrowserError> {
-    let canonical_root = canonicalize_confinement_root(workspace_root)?;
-    let candidate = resolve_lexical_candidate(&canonical_root, raw_path, false)?;
-    let canonical_file = fs::canonicalize(&candidate).map_err(|error| {
+    let (canonical_root, rel_str) = resolve_confined_relative(workspace_root, raw_path, false)?;
+    let confined = ConfinedRoot::open(&canonical_root).map_err(|error| {
         BrowserError::InvalidArgument(format!(
-            "upload file `{raw_path}` cannot be accessed: {error}"
+            "confinement root `{}` is unavailable: {error}",
+            workspace_root.display()
         ))
     })?;
-    if !canonical_file.starts_with(&canonical_root) {
-        return Err(BrowserError::InvalidArgument(format!(
-            "upload file `{raw_path}` resolves outside confined workspace root"
-        )));
-    }
-    let meta = fs::metadata(&canonical_file).map_err(|error| {
-        BrowserError::InvalidArgument(format!("upload file `{raw_path}` stat failed: {error}"))
+    let _verified_file = confined.open_file_readonly(&rel_str).map_err(|error| {
+        BrowserError::InvalidArgument(format!(
+            "confined file `{raw_path}` cannot be accessed: {error}"
+        ))
     })?;
-    if !meta.is_file() {
+    Ok(join_relative_segments(&canonical_root, &rel_str))
+}
+
+/// Read a confined regular file inside `workspace_root` with a strict byte cap via
+/// [`ConfinedRoot::read_file_bounded`] (`CS-19`, `CS-34`, `CS-37`).
+///
+/// Fails closed BEFORE returning if the file exceeds `max_bytes`, is a symlink, or is not a
+/// regular file.
+pub fn read_confined_bytes_bounded(
+    workspace_root: &Path,
+    raw_path: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, BrowserError> {
+    let (canonical_root, rel_str) = resolve_confined_relative(workspace_root, raw_path, false)?;
+    let confined = ConfinedRoot::open(&canonical_root).map_err(|error| {
+        BrowserError::InvalidArgument(format!(
+            "confinement root `{}` is unavailable: {error}",
+            workspace_root.display()
+        ))
+    })?;
+    let bounded = confined
+        .read_file_bounded(&rel_str, max_bytes)
+        .map_err(|error| {
+            BrowserError::InvalidArgument(format!(
+                "failed reading confined file `{raw_path}`: {error}"
+            ))
+        })?;
+    if bounded.truncated {
         return Err(BrowserError::InvalidArgument(format!(
-            "upload path `{raw_path}` must be a regular file"
+            "confined file `{raw_path}` ({} bytes) exceeds maximum allowed size of {max_bytes} bytes",
+            bounded.total_size_bytes
         )));
     }
-    Ok(canonical_file)
+    Ok(bounded.bytes)
 }
 
 /// Resolve a list of upload file paths strictly inside `workspace_root` with bounded count.
@@ -181,43 +292,78 @@ pub fn resolve_confined_upload_files(
 
 /// Resolve a writable file destination strictly inside `root` without creating it yet.
 ///
-/// Verifies that the longest existing ancestor and any existing target symlink stay inside `root`.
+/// Verifies every existing ancestor and target via [`ConfinedRoot::stat_entry`] so symlinks,
+/// directories, FIFOs, ADS names, and reserved metadata paths fail closed (`CS-19`, `CS-34`).
 pub fn resolve_confined_write_path(root: &Path, raw_path: &str) -> Result<PathBuf, BrowserError> {
-    let canonical_root = canonicalize_confinement_root(root)?;
-    let candidate = resolve_lexical_candidate(&canonical_root, raw_path, false)?;
-    if candidate == canonical_root {
-        return Err(BrowserError::InvalidArgument(
-            "output file path must not point to the confinement root directory itself".to_owned(),
-        ));
+    let (canonical_root, rel_str) = resolve_confined_relative(root, raw_path, false)?;
+    reject_reserved_metadata_components(&rel_str, raw_path)?;
+    let confined = ConfinedRoot::open(&canonical_root).map_err(|error| {
+        BrowserError::InvalidArgument(format!(
+            "confinement root `{}` is unavailable: {error}",
+            root.display()
+        ))
+    })?;
+
+    // Inspect each existing ancestor prefix without following symlinks.
+    let segments: Vec<&str> = rel_str.split('/').collect();
+    let mut prefix = String::new();
+    for segment in segments.iter().take(segments.len().saturating_sub(1)) {
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(segment);
+        match confined.stat_entry(&prefix) {
+            Ok(info) if info.kind == EntryKind::Directory => {}
+            Ok(info) if info.kind == EntryKind::Symlink => {
+                return Err(BrowserError::InvalidArgument(format!(
+                    "refusing to write through symlink ancestor `{prefix}` for `{raw_path}`"
+                )));
+            }
+            Ok(_) => {
+                return Err(BrowserError::InvalidArgument(format!(
+                    "output parent `{prefix}` for `{raw_path}` is not a directory"
+                )));
+            }
+            Err(FsSafeError::NotFound { .. }) => break,
+            Err(error) => {
+                return Err(BrowserError::InvalidArgument(format!(
+                    "cannot inspect output parent `{prefix}` for `{raw_path}`: {error}"
+                )));
+            }
+        }
     }
 
-    // Reject symlinks at the target location itself.
-    if let Ok(meta) = fs::symlink_metadata(&candidate) {
-        if meta.file_type().is_symlink() {
+    match confined.stat_entry(&rel_str) {
+        Ok(info) if info.kind == EntryKind::File => {}
+        Ok(info) if info.kind == EntryKind::Symlink => {
             return Err(BrowserError::InvalidArgument(format!(
                 "refusing to write through symlink `{raw_path}`"
             )));
         }
-        if meta.is_dir() {
+        Ok(info) if info.kind == EntryKind::Directory => {
             return Err(BrowserError::InvalidArgument(format!(
                 "output path `{raw_path}` is an existing directory"
             )));
         }
+        Ok(_) => {
+            return Err(BrowserError::InvalidArgument(format!(
+                "output path `{raw_path}` is not a regular file"
+            )));
+        }
+        Err(FsSafeError::NotFound { .. }) => {}
+        Err(error) => {
+            return Err(BrowserError::InvalidArgument(format!(
+                "cannot resolve output path `{raw_path}`: {error}"
+            )));
+        }
     }
 
-    let resolved = canonicalize_longest_existing_prefix(&candidate).map_err(|error| {
-        BrowserError::InvalidArgument(format!("cannot resolve output path `{raw_path}`: {error}"))
-    })?;
-    if !resolved.starts_with(&canonical_root) {
-        return Err(BrowserError::InvalidArgument(format!(
-            "output path `{raw_path}` escapes confined root"
-        )));
-    }
-    Ok(resolved)
+    Ok(join_relative_segments(&canonical_root, &rel_str))
 }
 
-/// Write `bytes` to a workspace-confined file path, creating intermediate subdirectories strictly
-/// inside `root` and enforcing [`MAX_CONFINED_WRITE_BYTES`].
+/// Atomically write `bytes` to a workspace-confined file path via
+/// [`ConfinedRoot::write_file_atomic`], creating intermediate subdirectories strictly inside
+/// `root` and enforcing [`MAX_CONFINED_WRITE_BYTES`] (`CS-19`, `CS-34`, `CS-37`).
 pub fn write_confined_bytes(
     root: &Path,
     raw_path: &str,
@@ -229,61 +375,95 @@ pub fn write_confined_bytes(
             bytes.len()
         )));
     }
-    let canonical_root = canonicalize_confinement_root(root)?;
-    let dest = resolve_confined_write_path(&canonical_root, raw_path)?;
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent).map_err(|error| {
-            BrowserError::InvalidArgument(format!(
-                "failed creating output parent directory for `{raw_path}`: {error}"
-            ))
-        })?;
-        let canonical_parent = fs::canonicalize(parent).map_err(|error| {
-            BrowserError::InvalidArgument(format!(
-                "failed canonicalizing output parent directory for `{raw_path}`: {error}"
-            ))
-        })?;
-        if !canonical_parent.starts_with(&canonical_root) {
-            return Err(BrowserError::InvalidArgument(format!(
-                "output parent directory for `{raw_path}` escapes confined root"
-            )));
-        }
-    }
-    fs::write(&dest, bytes).map_err(|error| {
-        BrowserError::InvalidArgument(format!("failed writing `{raw_path}`: {error}"))
+    let (canonical_root, rel_str) = resolve_confined_relative(root, raw_path, false)?;
+    reject_reserved_metadata_components(&rel_str, raw_path)?;
+    let confined = ConfinedRoot::open(&canonical_root).map_err(|error| {
+        BrowserError::InvalidArgument(format!(
+            "confinement root `{}` is unavailable: {error}",
+            root.display()
+        ))
     })?;
-    Ok(dest)
+    confined
+        .write_file_atomic(&rel_str, bytes, true, true)
+        .map_err(|error| {
+            BrowserError::InvalidArgument(format!("failed writing `{raw_path}`: {error}"))
+        })?;
+    Ok(join_relative_segments(&canonical_root, &rel_str))
 }
 
-/// Resolve (and create if needed) a confined directory strictly inside `root` (e.g. for downloads).
+/// Resolve (and create if needed) a confined directory strictly inside `root` (e.g. for browser
+/// downloads via `Browser.setDownloadBehavior`).
 pub fn resolve_confined_directory(
     root: &Path,
     raw_subdir: Option<&str>,
 ) -> Result<PathBuf, BrowserError> {
-    let canonical_root = canonicalize_confinement_root(root)?;
-    let candidate = match raw_subdir {
-        Some(sub) => resolve_lexical_candidate(&canonical_root, sub, true)?,
-        None => canonical_root.clone(),
+    let (canonical_root, rel_str) = match raw_subdir {
+        Some(sub) => resolve_confined_relative(root, sub, true)?,
+        None => (canonicalize_confinement_root(root)?, String::new()),
     };
-    let resolved_before = canonicalize_longest_existing_prefix(&candidate).map_err(|error| {
-        BrowserError::InvalidArgument(format!("invalid confined directory: {error}"))
-    })?;
-    if !resolved_before.starts_with(&canonical_root) {
-        return Err(BrowserError::InvalidArgument(
-            "directory escapes confined root".to_owned(),
-        ));
+    if rel_str.is_empty() {
+        return Ok(canonical_root);
     }
-    fs::create_dir_all(&resolved_before).map_err(|error| {
-        BrowserError::InvalidArgument(format!("failed creating confined directory: {error}"))
+    reject_reserved_metadata_components(&rel_str, raw_subdir.unwrap_or_default())?;
+
+    let confined = ConfinedRoot::open(&canonical_root).map_err(|error| {
+        BrowserError::InvalidArgument(format!(
+            "confinement root `{}` is unavailable: {error}",
+            root.display()
+        ))
     })?;
-    let canonical_dir = fs::canonicalize(&resolved_before).map_err(|error| {
-        BrowserError::InvalidArgument(format!("failed canonicalizing confined directory: {error}"))
-    })?;
-    if !canonical_dir.starts_with(&canonical_root) || !canonical_dir.is_dir() {
-        return Err(BrowserError::InvalidArgument(
-            "resolved path escapes confined root or is not a directory".to_owned(),
-        ));
+
+    let mut prefix = String::new();
+    let mut current_path = canonical_root.clone();
+    for segment in rel_str.split('/') {
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(segment);
+        current_path.push(segment);
+
+        match confined.stat_entry(&prefix) {
+            Ok(info) if info.kind == EntryKind::Directory => {}
+            Ok(_) => {
+                return Err(BrowserError::InvalidArgument(format!(
+                    "confined directory component `{prefix}` is not a directory"
+                )));
+            }
+            Err(FsSafeError::NotFound { .. }) => {
+                // CS-19: `ConfinedRoot` does not currently expose a public `create_dir` helper,
+                // and Chromium's `Browser.setDownloadBehavior` requires an existing OS directory
+                // path. Every parent was verified via `ConfinedRoot::stat_entry` above, `segment`
+                // passed `is_portable_name`, and the created entry is immediately re-verified via
+                // `ConfinedRoot::stat_entry` below.
+                match fs::create_dir(&current_path) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(error) => {
+                        return Err(BrowserError::InvalidArgument(format!(
+                            "failed creating confined directory `{prefix}`: {error}"
+                        )));
+                    }
+                }
+                let verified = confined.stat_entry(&prefix).map_err(|error| {
+                    BrowserError::InvalidArgument(format!(
+                        "failed verifying confined directory `{prefix}`: {error}"
+                    ))
+                })?;
+                if verified.kind != EntryKind::Directory {
+                    return Err(BrowserError::InvalidArgument(format!(
+                        "confined directory `{prefix}` resolved to a non-directory"
+                    )));
+                }
+            }
+            Err(error) => {
+                return Err(BrowserError::InvalidArgument(format!(
+                    "confined directory `{prefix}` is invalid: {error}"
+                )));
+            }
+        }
     }
-    Ok(canonical_dir)
+
+    Ok(current_path)
 }
 
 /// Sanitize a browser-suggested download filename into a safe single path segment.
@@ -300,7 +480,7 @@ pub fn sanitize_download_filename(raw: &str) -> String {
         cleaned.push(mapped);
     }
     let trimmed = cleaned.trim_matches(['.', ' ']);
-    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." || !is_portable_name(trimmed) {
         "download.bin".to_owned()
     } else {
         trimmed.to_owned()
@@ -312,7 +492,7 @@ mod tests {
     use super::*;
 
     fn temp_workspace(label: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = env::temp_dir().join(format!(
             "oms-tool-browser-confinement-{label}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
@@ -331,12 +511,18 @@ mod tests {
         let file = nested.join("report.pdf");
         fs::write(&file, b"%PDF-1.4").expect("write file");
 
+        let canon_root = canonicalize_confinement_root(&root).expect("canon root");
         let resolved =
             resolve_confined_existing_file(&root, "assets/report.pdf").expect("valid relative");
-        assert_eq!(resolved, fs::canonicalize(&file).expect("canonical"));
+        assert_eq!(resolved, canon_root.join("assets").join("report.pdf"));
+
+        let resolved_abs =
+            resolve_confined_existing_file(&root, &resolved.to_string_lossy()).expect("valid abs");
+        assert_eq!(resolved_abs, resolved);
 
         for rejected in [
             "",
+            "   ",
             "../outside.txt",
             "assets/../../etc/passwd",
             "/etc/passwd",
@@ -349,6 +535,68 @@ mod tests {
                 "expected rejection for `{rejected}`"
             );
         }
+
+        drop(fs::remove_dir_all(&root));
+    }
+
+    #[test]
+    fn confined_paths_reject_windows_ads_and_trailing_dots_or_spaces_for_relative_and_absolute() {
+        let root = temp_workspace("ads-portable");
+        let canon = canonicalize_confinement_root(&root).expect("canon");
+
+        let rel_cases = [
+            "report.txt:hidden",
+            "report.txt::$DATA",
+            "dir::$INDEX_ALLOCATION/file.txt",
+            "report.txt.",
+            "dir./report.txt",
+            "report.txt ",
+            "dir /report.txt",
+            "NUL",
+            "CON.txt",
+            ".git/config",
+            ".oms/state.json",
+        ];
+        for rel in rel_cases {
+            assert!(
+                resolve_confined_write_path(&root, rel).is_err(),
+                "expected write-path rejection for relative `{rel}`"
+            );
+            assert!(
+                resolve_confined_directory(&root, Some(rel)).is_err(),
+                "expected directory rejection for relative `{rel}`"
+            );
+            let abs = format!("{}/{rel}", canon.display());
+            assert!(
+                resolve_confined_write_path(&root, &abs).is_err(),
+                "expected write-path rejection for absolute `{abs}`"
+            );
+            assert!(
+                resolve_confined_existing_file(&root, &abs).is_err(),
+                "expected existing-file rejection for absolute `{abs}`"
+            );
+            assert!(
+                resolve_confined_directory(&root, Some(&abs)).is_err(),
+                "expected directory rejection for absolute `{abs}`"
+            );
+        }
+
+        drop(fs::remove_dir_all(&root));
+    }
+
+    #[test]
+    fn confined_bounded_read_enforces_size_limit_before_returning() {
+        let root = temp_workspace("bounded-read");
+        write_confined_bytes(&root, "state/small.json", b"{\"ok\":true}").expect("write small");
+        write_confined_bytes(&root, "state/big.json", &vec![b'x'; 256]).expect("write big");
+
+        let small =
+            read_confined_bytes_bounded(&root, "state/small.json", 64).expect("within bound");
+        assert_eq!(small, b"{\"ok\":true}");
+
+        let err = read_confined_bytes_bounded(&root, "state/big.json", 64)
+            .expect_err("oversized read must fail closed");
+        assert!(matches!(err, BrowserError::InvalidArgument(_)));
 
         drop(fs::remove_dir_all(&root));
     }
@@ -366,11 +614,13 @@ mod tests {
         let link = root.join("escape.txt");
         symlink(&secret, &link).expect("create symlink");
         assert!(resolve_confined_existing_file(&root, "escape.txt").is_err());
+        assert!(read_confined_bytes_bounded(&root, "escape.txt", 1024).is_err());
         assert!(write_confined_bytes(&root, "escape.txt", b"overwrite").is_err());
 
         let dir_link = root.join("escape-dir");
         symlink(&outside, &dir_link).expect("create dir symlink");
         assert!(write_confined_bytes(&root, "escape-dir/out.png", b"data").is_err());
+        assert!(resolve_confined_write_path(&root, "escape-dir/out.png").is_err());
         assert!(resolve_confined_directory(&root, Some("escape-dir")).is_err());
 
         drop(fs::remove_dir_all(&root));
@@ -382,14 +632,19 @@ mod tests {
         let root = temp_workspace("write");
         let written =
             write_confined_bytes(&root, "shots/page.png", b"png-data").expect("write confined");
-        assert_eq!(fs::read(&written).expect("read back"), b"png-data");
+        assert_eq!(
+            read_confined_bytes_bounded(&root, "shots/page.png", 1024).expect("read back"),
+            b"png-data"
+        );
+        assert!(written.starts_with(canonicalize_confinement_root(&root).expect("canon")));
 
         let dl_dir = resolve_confined_directory(&root, Some("downloads/tab1")).expect("dl dir");
-        assert!(dl_dir.starts_with(fs::canonicalize(&root).expect("canon")));
+        assert!(dl_dir.starts_with(canonicalize_confinement_root(&root).expect("canon")));
 
         assert_eq!(sanitize_download_filename("../../evil.exe"), "evil.exe");
         assert_eq!(sanitize_download_filename(".."), "download.bin");
         assert_eq!(sanitize_download_filename("my:file?.pdf"), "my_file_.pdf");
+        assert_eq!(sanitize_download_filename("NUL"), "download.bin");
 
         drop(fs::remove_dir_all(&root));
     }

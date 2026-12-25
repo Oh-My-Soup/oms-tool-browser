@@ -245,8 +245,8 @@ pub struct ScreenshotDiffResult {
     pub revision: u64,
     pub diff_ratio: f64,
     pub threshold: f64,
-    pub previous_sha256: Option<String>,
-    pub current_sha256: String,
+    pub previous_sha256: Option<ContentDigest>,
+    pub current_sha256: ContentDigest,
     pub dimensions_changed: bool,
     pub previous_dimensions: Option<ImageDimensions>,
     pub current_dimensions: ImageDimensions,
@@ -256,7 +256,7 @@ pub struct ScreenshotDiffResult {
 
 #[derive(Clone)]
 struct ScreenshotBaseline {
-    sha256_hex: String,
+    digest: ContentDigest,
     dimensions: ImageDimensions,
     bytes: Vec<u8>,
     revision: u64,
@@ -266,7 +266,7 @@ struct ScreenshotBaseline {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScreenshotDiffBaseline<'a> {
     pub bytes: &'a [u8],
-    pub sha256_hex: &'a str,
+    pub digest: &'a ContentDigest,
     pub dimensions: ImageDimensions,
     pub revision: u64,
 }
@@ -275,7 +275,7 @@ pub struct ScreenshotDiffBaseline<'a> {
 pub fn diff_screenshot_bytes(
     previous: Option<ScreenshotDiffBaseline<'_>>,
     current_bytes: &[u8],
-    current_sha256: &str,
+    current_digest: &ContentDigest,
     current_dimensions: ImageDimensions,
     threshold: f64,
 ) -> ScreenshotDiffResult {
@@ -292,7 +292,7 @@ pub fn diff_screenshot_bytes(
             diff_ratio: 1.0,
             threshold: clamped_threshold,
             previous_sha256: None,
-            current_sha256: current_sha256.to_owned(),
+            current_sha256: current_digest.clone(),
             dimensions_changed: false,
             previous_dimensions: None,
             current_dimensions,
@@ -302,14 +302,14 @@ pub fn diff_screenshot_bytes(
     };
 
     let dimensions_changed = prev.dimensions != current_dimensions;
-    if prev.sha256_hex == current_sha256 && !dimensions_changed {
+    if prev.digest == current_digest && !dimensions_changed {
         return ScreenshotDiffResult {
             changed: false,
             revision: prev.revision,
             diff_ratio: 0.0,
             threshold: clamped_threshold,
-            previous_sha256: Some(prev.sha256_hex.to_owned()),
-            current_sha256: current_sha256.to_owned(),
+            previous_sha256: Some(prev.digest.clone()),
+            current_sha256: current_digest.clone(),
             dimensions_changed: false,
             previous_dimensions: Some(prev.dimensions),
             current_dimensions,
@@ -347,8 +347,8 @@ pub fn diff_screenshot_bytes(
         revision,
         diff_ratio,
         threshold: clamped_threshold,
-        previous_sha256: Some(prev.sha256_hex.to_owned()),
-        current_sha256: current_sha256.to_owned(),
+        previous_sha256: Some(prev.digest.clone()),
+        current_sha256: current_digest.clone(),
         dimensions_changed,
         previous_dimensions: Some(prev.dimensions),
         current_dimensions,
@@ -379,14 +379,14 @@ impl ScreenshotDiffTracker {
             .get(scope)
             .map(|prev| ScreenshotDiffBaseline {
                 bytes: &prev.bytes,
-                sha256_hex: &prev.sha256_hex,
+                digest: &prev.digest,
                 dimensions: prev.dimensions,
                 revision: prev.revision,
             });
         let result = diff_screenshot_bytes(
             baseline,
             &image.bytes,
-            image.digest.as_hex(),
+            &image.digest,
             current_dims,
             threshold,
         );
@@ -400,7 +400,7 @@ impl ScreenshotDiffTracker {
             self.baselines.insert(
                 scope.to_owned(),
                 ScreenshotBaseline {
-                    sha256_hex: image.digest.as_hex().to_owned(),
+                    digest: image.digest.clone(),
                     dimensions: current_dims,
                     bytes: image.bytes.clone(),
                     revision: result.revision,
@@ -478,9 +478,7 @@ mod tests {
         assert!(mutated.changed);
         assert_eq!(mutated.revision, 2);
         assert!(mutated.diff_ratio > 0.01);
-        assert_eq!(
-            mutated.previous_sha256.as_deref(),
-            Some(frame_one.digest.as_hex())
-        );
+        assert_eq!(mutated.previous_sha256.as_ref(), Some(&frame_one.digest));
+        assert_eq!(mutated.current_sha256, frame_two.digest);
     }
 }

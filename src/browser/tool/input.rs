@@ -132,8 +132,6 @@ pub(super) struct BrowserToolInput {
     #[serde(default)]
     pub(super) cookie_names: Option<Vec<String>>,
     #[serde(default)]
-    pub(super) include_values: Option<bool>,
-    #[serde(default)]
     pub(super) storage_state: Option<BrowserStorageState>,
     #[serde(default)]
     pub(super) accept: Option<bool>,
@@ -196,7 +194,7 @@ pub(super) fn parse_browser_input(arguments: &Value) -> Result<BrowserToolInput,
 
 pub(super) fn browser_tool_input_schema() -> Value {
     let mut properties = serde_json::Map::new();
-    let entries: [(&str, Value); 67] = [
+    let entries: [(&str, Value); 66] = [
         (
             "action",
             json!({
@@ -340,7 +338,6 @@ pub(super) fn browser_tool_input_schema() -> Value {
             "cookie_names",
             json!({ "type": "array", "items": { "type": "string" } }),
         ),
-        ("include_values", json!({ "type": "boolean" })),
         ("storage_state", json!({ "type": "object" })),
         ("accept", json!({ "type": "boolean" })),
         ("prompt_text", json!({ "type": "string" })),
