@@ -25,5 +25,5 @@ mode = "same_origin_only"
 
 [[interfaces.capabilities]]
 cap = "process_spawn"
-allowed_program_handles = ["browser-navigate", "browser-eval"]
+allowed_program_handles = ["browser-eval", "browser-navigate"]
 allow_network = true
