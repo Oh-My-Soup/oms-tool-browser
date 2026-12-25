@@ -11,15 +11,15 @@ use std::{
 
 use futures_util::{SinkExt, StreamExt};
 use oms_contracts::{
-    BranchId, CapabilitySpec, LogicalCallId, NetworkProtocol, SessionId, ToolInvocation,
-    ToolOutput, TurnId,
+    BranchId, CapabilitySpec, LogicalCallId, NetworkProtocol, RedirectPolicy, SessionId,
+    ToolInvocation, ToolOutput, TurnId,
 };
 use oms_sdk::{
     CancelSignal, DenyAllHostCapProxy, ProgressReporter, SdkError, Tool, ToolExecutionContext,
 };
 use oms_tool_browser::{
     AriaSnapshotOptions, BROWSER_TOOL_ID, BrowserError, BrowserSecurityPolicy, BrowserSupervisor,
-    BrowserTool, BrowserToolConfig, GrantRule, SubresourceRule,
+    BrowserTool, BrowserToolConfig, GrantRule, NormalizedOrigin, SubresourceRule,
 };
 use serde_json::{Value, json};
 use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
@@ -432,7 +432,7 @@ async fn only_allowed_origins_are_opened_when_the_origins_are_limited() {
     let grant = CapabilitySpec::NetworkConnect {
         origin: "https://docs.example.com".to_owned(),
         protocol: NetworkProtocol::Https,
-        redirect_policy: oms_contracts::RedirectPolicy::SameOriginOnly,
+        redirect_policy: RedirectPolicy::SameOriginOnly,
     };
     assert!(policy.authorize_initial_navigation(DOCS, &[grant]).is_err());
 }
@@ -674,4 +674,211 @@ async fn tab_is_not_opened_when_requests_cannot_be_held_back() {
     );
     let log = browser.wait_for(|log| log.closed == ["tab"]).await;
     assert_eq!(log.sent, [] as [String; 0]);
+}
+
+#[test]
+fn public_subresources_reject_ungranted_loopback_and_private_targets() {
+    let example_origin = NormalizedOrigin::parse("https://example.com").expect("valid origin");
+    let local_origin = NormalizedOrigin::parse("http://127.0.0.1:3000").expect("valid origin");
+    let lan_origin = NormalizedOrigin::parse("http://10.0.0.5:8080").expect("valid origin");
+    let example_only_caps = vec![CapabilitySpec::NetworkConnect {
+        origin: "https://example.com".to_owned(),
+        protocol: NetworkProtocol::Https,
+        redirect_policy: RedirectPolicy::SameOriginOnly,
+    }];
+
+    // Loopback enabled for one explicit origin + PublicOrigins must NOT admit ungranted loopback.
+    let loopback_policy = BrowserSecurityPolicy::new()
+        .with_allow_loopback(true)
+        .with_allowed_origin("http://127.0.0.1:3000")
+        .expect("loopback origin allowed")
+        .with_allowed_origin("https://example.com")
+        .expect("public origin allowed")
+        .with_subresource_rule(SubresourceRule::PublicOrigins);
+
+    for ungranted_loopback in [
+        "http://127.0.0.1:9222/json/list",
+        "http://localhost:9222/json/list",
+        "http://[::1]:9222/json/list",
+        "http://api.localhost:8080/secret",
+        "http://[::ffff:127.0.0.1]:9222/json/list",
+    ] {
+        for document_origin in [Some(&example_origin), Some(&local_origin), None] {
+            let err = loopback_policy
+                .authorize_subresource(ungranted_loopback, document_origin, &[])
+                .expect_err("ungranted loopback subresource must be denied under PublicOrigins");
+            assert!(
+                matches!(err, BrowserError::OriginNotGranted { .. }),
+                "{ungranted_loopback} (doc={document_origin:?}): expected OriginNotGranted, got {err:?}"
+            );
+        }
+    }
+
+    // Explicitly granted loopback, same-origin loopback, and public origins still succeed.
+    loopback_policy
+        .authorize_subresource("https://cdn.example.net/lib.js", Some(&example_origin), &[])
+        .expect("public subresource allowed");
+    loopback_policy
+        .authorize_subresource("http://127.0.0.1:3000/app.js", Some(&local_origin), &[])
+        .expect("same-origin loopback subresource allowed");
+    loopback_policy
+        .authorize_subresource("http://127.0.0.1:3000/api", Some(&example_origin), &[])
+        .expect("statically granted loopback subresource allowed when caps empty");
+
+    // Attenuated non-empty caps that exclude the loopback origin must deny it too.
+    let attenuated_loopback_err = loopback_policy
+        .authorize_subresource(
+            "http://127.0.0.1:3000/api",
+            Some(&example_origin),
+            &example_only_caps,
+        )
+        .expect_err("attenuated caps without loopback grant must deny loopback subresource");
+    assert!(
+        matches!(
+            attenuated_loopback_err,
+            BrowserError::OriginNotGranted { .. }
+        ),
+        "expected OriginNotGranted, got {attenuated_loopback_err:?}"
+    );
+    loopback_policy
+        .authorize_subresource(
+            "https://cdn.example.net/lib.js",
+            Some(&example_origin),
+            &example_only_caps,
+        )
+        .expect("public subresource still allowed with attenuated caps");
+
+    // Cloud metadata and disabled private networks remain SSRF-blocked.
+    assert!(matches!(
+        loopback_policy.authorize_subresource(METADATA, Some(&example_origin), &[]),
+        Err(BrowserError::SsrfBlocked { .. })
+    ));
+    assert!(matches!(
+        loopback_policy.authorize_subresource("http://10.0.0.1/admin", Some(&example_origin), &[]),
+        Err(BrowserError::SsrfBlocked { .. })
+    ));
+
+    // Private networks enabled for one explicit origin + PublicOrigins must NOT admit ungranted LAN.
+    let private_policy = BrowserSecurityPolicy::new()
+        .with_allow_private_networks(true)
+        .with_allowed_origin("http://10.0.0.5:8080")
+        .expect("private origin allowed")
+        .with_allowed_origin("https://example.com")
+        .expect("public origin allowed")
+        .with_subresource_rule(SubresourceRule::PublicOrigins);
+
+    for ungranted_private in [
+        "http://10.0.0.1/admin",
+        "http://172.16.0.1/admin",
+        "http://192.168.1.1/admin",
+        "http://[fd12:3456::1]/admin",
+        "http://secret.internal/api",
+        "http://printer.local/status",
+        "http://nas.home.arpa/share",
+        "http://intranet/dashboard",
+    ] {
+        for document_origin in [Some(&example_origin), Some(&lan_origin), None] {
+            let err = private_policy
+                .authorize_subresource(ungranted_private, document_origin, &[])
+                .expect_err(
+                    "ungranted private-network subresource must be denied under PublicOrigins",
+                );
+            assert!(
+                matches!(err, BrowserError::OriginNotGranted { .. }),
+                "{ungranted_private} (doc={document_origin:?}): expected OriginNotGranted, got {err:?}"
+            );
+        }
+    }
+
+    private_policy
+        .authorize_subresource("https://cdn.example.net/lib.js", Some(&lan_origin), &[])
+        .expect("public subresource allowed from private document");
+    private_policy
+        .authorize_subresource("http://10.0.0.5:8080/app.js", Some(&lan_origin), &[])
+        .expect("same-origin private subresource allowed");
+    private_policy
+        .authorize_subresource("http://10.0.0.5:8080/api", Some(&example_origin), &[])
+        .expect("statically granted private subresource allowed when caps empty");
+
+    let attenuated_private_err = private_policy
+        .authorize_subresource(
+            "http://10.0.0.5:8080/api",
+            Some(&example_origin),
+            &example_only_caps,
+        )
+        .expect_err("attenuated caps without private grant must deny private subresource");
+    assert!(
+        matches!(
+            attenuated_private_err,
+            BrowserError::OriginNotGranted { .. }
+        ),
+        "expected OriginNotGranted, got {attenuated_private_err:?}"
+    );
+    assert!(matches!(
+        private_policy.authorize_subresource(METADATA, Some(&example_origin), &[]),
+        Err(BrowserError::SsrfBlocked { .. })
+    ));
+    assert!(matches!(
+        private_policy.authorize_subresource("http://[fd00:ec2::254]/", Some(&example_origin), &[]),
+        Err(BrowserError::SsrfBlocked { .. })
+    ));
+    assert!(matches!(
+        private_policy.authorize_subresource(
+            "http://127.0.0.1:9222/json/list",
+            Some(&example_origin),
+            &[]
+        ),
+        Err(BrowserError::SsrfBlocked { .. })
+    ));
+}
+
+#[tokio::test]
+async fn public_subresources_do_not_reach_ungranted_loopback_or_private_hosts() {
+    const LOCAL_APP: &str = "http://127.0.0.1:3000/widget.js";
+    const LOCAL_CDP: &str = "http://127.0.0.1:9222/json/list";
+    const LOCAL_CDP_VERSION: &str = "http://127.0.0.1:9222/json/version";
+    const GRANTED_LAN: &str = "http://10.0.0.5:8080/api.js";
+    const UNGRANTED_LAN: &str = "http://10.0.0.1/admin";
+    const REDIRECTING_CDN: &str = "https://cdn.example.net/redirect.js";
+
+    let mut browser = TestBrowser::start(Script {
+        redirects: vec![(REDIRECTING_CDN, LOCAL_CDP_VERSION)],
+        subresources: vec![
+            CDN,
+            LOCAL_APP,
+            LOCAL_CDP,
+            GRANTED_LAN,
+            UNGRANTED_LAN,
+            REDIRECTING_CDN,
+        ],
+        ..Script::default()
+    })
+    .await;
+
+    let policy = BrowserSecurityPolicy::new()
+        .with_allow_loopback(true)
+        .with_allow_private_networks(true)
+        .with_allowed_origin("https://portal.example.com")
+        .expect("valid origin")
+        .with_allowed_origin("http://127.0.0.1:3000")
+        .expect("valid loopback origin")
+        .with_allowed_origin("http://10.0.0.5:8080")
+        .expect("valid private origin")
+        .with_subresource_rule(SubresourceRule::PublicOrigins);
+    let mut supervisor =
+        BrowserSupervisor::new(BrowserToolConfig::new(&browser.ws_url).with_policy(policy));
+
+    supervisor
+        .open_tab(Some("main"), Some(HOME), None, None, &[])
+        .await
+        .expect("page opens while ungranted local/private subresources are refused");
+
+    let expected_sent = vec![HOME, CDN, LOCAL_APP, GRANTED_LAN, REDIRECTING_CDN];
+    let expected_refused = vec![LOCAL_CDP, UNGRANTED_LAN, LOCAL_CDP_VERSION];
+    let total = expected_sent.len() + expected_refused.len();
+    let log = browser
+        .wait_for(|log| log.sent.len() + log.refused.len() == total)
+        .await;
+    assert_eq!(log.sent, expected_sent);
+    assert_eq!(log.refused, expected_refused);
 }
