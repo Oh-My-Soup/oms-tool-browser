@@ -1,0 +1,1779 @@
+//! Mock CDP WebSocket integration tests covering managed browser auto-launch, multimodal
+//! `ImageRef` screenshots, rich CDP actions/selectors/waits, console & network ring buffers,
+//! HAR export, cookies & `storage_state` redaction, confined downloads/uploads, JS dialogs,
+//! device/geolocation/timezone emulation, ARIA snapshot diffing, screenshot diffing, CDP tracing,
+//! accessibility audits, and `BrowserEvaluateTool` capability gating + bounded results.
+
+#![forbid(unsafe_code)]
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use base64::Engine as _;
+use futures_util::{SinkExt, StreamExt};
+use oms_contracts::{
+    BlobRef, BranchId, CapabilitySpec, ContentBlock, ContentDigest, LogicalCallId, NetworkProtocol,
+    RedirectPolicy, ResourceHandleId, SessionId, ToolInvocation, TurnId,
+};
+use oms_sdk::{
+    CancelSignal, DenyAllHostCapProxy, ProgressReporter, SdkError, Tool, ToolExecutionContext,
+};
+use oms_tool_browser::{
+    BROWSER_EVAL_CAPABILITY_HANDLE, BROWSER_EVALUATE_TOOL_ID, BROWSER_NAV_CAPABILITY_HANDLE,
+    BROWSER_TOOL_ID, BrowserEvaluateTool, BrowserMode, BrowserSecurityPolicy, BrowserSupervisor,
+    BrowserTool, BrowserToolConfig, MAX_EVAL_EXPRESSION_BYTES, ManagedBrowserLaunchConfig,
+    ManagedBrowserLauncher, REDACTED_VALUE,
+};
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tokio_tungstenite::tungstenite::Message;
+
+fn make_ctx(call_id: u64) -> ToolExecutionContext {
+    ToolExecutionContext {
+        host_caps: Arc::new(DenyAllHostCapProxy::new("unused in browser parity test")),
+        progress: ProgressReporter::noop(LogicalCallId::new(call_id)),
+        cancel: CancelSignal::never(),
+        earlier_settled: oms_sdk::EarlierSettled::default(),
+    }
+}
+
+fn make_invocation(
+    call_id: u64,
+    tool_id: &str,
+    args: Value,
+    granted_capabilities: Vec<CapabilitySpec>,
+) -> ToolInvocation {
+    ToolInvocation {
+        logical_call_id: LogicalCallId::new(call_id),
+        tool_id: tool_id.to_owned(),
+        arguments_json: args,
+        session_id: SessionId::initial(),
+        branch_id: BranchId::initial(),
+        turn_id: TurnId::initial(),
+        binding: None,
+        granted_capabilities,
+    }
+}
+
+fn nav_cap(origin: &str) -> CapabilitySpec {
+    CapabilitySpec::NetworkConnect {
+        origin: origin.to_owned(),
+        protocol: NetworkProtocol::Https,
+        redirect_policy: RedirectPolicy::SameOriginOnly,
+    }
+}
+
+fn process_cap(handle: &str) -> CapabilitySpec {
+    CapabilitySpec::ProcessSpawn {
+        allowed_program_handles: vec![ResourceHandleId::new(handle).expect("valid handle")],
+        allow_network: true,
+    }
+}
+
+fn make_temp_dir(label: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "oms-browser-parity-{label}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |dur| dur.as_nanos())
+    ));
+    fs::create_dir_all(&dir).expect("create temp test dir");
+    dir
+}
+
+fn synthetic_png(width: u32, height: u32, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    out.extend_from_slice(&13u32.to_be_bytes());
+    out.extend_from_slice(b"IHDR");
+    out.extend_from_slice(&width.to_be_bytes());
+    out.extend_from_slice(&height.to_be_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+// ============================================================================
+// Rich Mock CDP WebSocket Server
+// ============================================================================
+
+#[derive(Debug, Default)]
+struct RichMockState {
+    commands: Vec<(String, Value)>,
+    mouse_events: Vec<Value>,
+    uploaded_files: Vec<Vec<String>>,
+    cookies: Vec<Value>,
+    handled_dialogs: Vec<Value>,
+    eval_expressions: Vec<String>,
+    eval_response_override: Option<String>,
+    screenshot_bytes: Vec<u8>,
+    ax_nodes: Vec<Value>,
+    dom_a11y_supplement: Value,
+    /// Number of polls before `wait_for_selector` / `wait_for_text` becomes true.
+    selector_ready_after_polls: usize,
+    selector_poll_count: usize,
+    text_ready_after_polls: usize,
+    text_poll_count: usize,
+    local_storage: Vec<Value>,
+    session_storage: Vec<Value>,
+    trace_chunks: Vec<Value>,
+    /// Queue of async CDP events pushed onto the next command reply.
+    queued_events: Vec<Value>,
+}
+
+struct RichMockServer {
+    ws_url: String,
+    state: Arc<Mutex<RichMockState>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl RichMockServer {
+    async fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback rich mock CDP server");
+        let addr = listener.local_addr().expect("local_addr");
+        let ws_url = format!("ws://127.0.0.1:{}/devtools/browser/rich", addr.port());
+
+        let initial = RichMockState {
+            screenshot_bytes: synthetic_png(800, 600, b"initial-frame-pixels"),
+            ax_nodes: default_ax_nodes("Status: Idle"),
+            dom_a11y_supplement: json!({
+                "has_lang": true,
+                "duplicate_ids": [],
+                "images_missing_alt": []
+            }),
+            cookies: vec![json!({
+                "name": "session_token",
+                "value": "ultra-secret-session-cookie-value",
+                "domain": "portal.example.com",
+                "path": "/",
+                "httpOnly": true,
+                "secure": true,
+                "sameSite": "Strict"
+            })],
+            local_storage: vec![json!({ "name": "auth_state", "value": "secret-local-token" })],
+            session_storage: vec![json!({ "name": "csrf", "value": "secret-csrf-token" })],
+            trace_chunks: vec![
+                json!({ "name": "NavigationStart", "ph": "R", "ts": 1000 }),
+                json!({ "name": "FirstContentfulPaint", "ph": "R", "ts": 1250 }),
+            ],
+            ..RichMockState::default()
+        };
+        let state = Arc::new(Mutex::new(initial));
+        let state_bg = Arc::clone(&state);
+
+        let task = tokio::spawn(async move {
+            let mut target_seq = 1u64;
+            while let Ok((tcp_stream, _)) = listener.accept().await {
+                let st = Arc::clone(&state_bg);
+                let my_seq = target_seq;
+                target_seq += 100;
+                tokio::spawn(async move {
+                    let Ok(ws) = tokio_tungstenite::accept_async(tcp_stream).await else {
+                        return;
+                    };
+                    let (mut sink, mut stream) = ws.split();
+                    let mut current_url = "about:blank".to_owned();
+                    let mut local_seq = my_seq;
+
+                    while let Some(Ok(msg)) = stream.next().await {
+                        let Message::Text(txt) = msg else {
+                            continue;
+                        };
+                        let Ok(req) = serde_json::from_str::<Value>(&txt) else {
+                            continue;
+                        };
+                        let id = req.get("id").and_then(Value::as_u64).unwrap_or(0);
+                        let method = req
+                            .get("method")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        let params = req.get("params").cloned().unwrap_or(Value::Null);
+                        let session_id = req
+                            .get("sessionId")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+
+                        let mut post_events = Vec::new();
+                        let result = {
+                            let mut guard = st.lock().expect("mock state lock");
+                            guard.commands.push((method.clone(), params.clone()));
+                            let extra_events = std::mem::take(&mut guard.queued_events);
+                            post_events.extend(extra_events);
+
+                            match method.as_str() {
+                                "Target.createTarget" => {
+                                    let tid = format!("target-{local_seq}");
+                                    local_seq += 1;
+                                    json!({ "targetId": tid })
+                                }
+                                "Target.attachToTarget" => {
+                                    let tid = params["targetId"].as_str().unwrap_or("target-1");
+                                    json!({ "sessionId": format!("sess-{tid}") })
+                                }
+                                "Target.getTargets" => json!({ "targetInfos": [] }),
+                                "Target.closeTarget" => json!({ "success": true }),
+                                "Page.getFrameTree" => json!({
+                                    "frameTree": {
+                                        "frame": { "id": "frame-main", "url": current_url }
+                                    }
+                                }),
+                                "Page.navigate" => {
+                                    let url = params["url"].as_str().unwrap_or("").to_owned();
+                                    current_url.clone_from(&url);
+                                    let mut nav_ev = json!({
+                                        "method": "Page.frameNavigated",
+                                        "params": { "frame": { "id": "frame-main", "url": url } }
+                                    });
+                                    let mut load_ev = json!({
+                                        "method": "Page.loadEventFired",
+                                        "params": { "timestamp": 1.0 }
+                                    });
+                                    if let Some(sid) = &session_id {
+                                        nav_ev["sessionId"] = json!(sid);
+                                        load_ev["sessionId"] = json!(sid);
+                                    }
+                                    post_events.push(nav_ev);
+                                    post_events.push(load_ev);
+                                    json!({ "frameId": "frame-main" })
+                                }
+                                "Accessibility.getFullAXTree" => {
+                                    json!({ "nodes": guard.ax_nodes })
+                                }
+                                "DOM.getDocument" => {
+                                    json!({ "root": { "nodeId": 1, "backendNodeId": 1 } })
+                                }
+                                "Page.createIsolatedWorld" => json!({ "executionContextId": 9 }),
+                                "DOM.resolveNode" => {
+                                    let bid = params
+                                        .get("backendNodeId")
+                                        .and_then(Value::as_i64)
+                                        .unwrap_or(1);
+                                    json!({
+                                        "object": {
+                                            "type": "object",
+                                            "subtype": "node",
+                                            "objectId": format!("obj-{bid}")
+                                        }
+                                    })
+                                }
+                                "DOM.getContentQuads" => json!({
+                                    "quads": [[100.0, 120.0, 220.0, 120.0, 220.0, 160.0, 100.0, 160.0]]
+                                }),
+                                "DOM.setFileInputFiles" => {
+                                    let files: Vec<String> =
+                                        params["files"].as_array().map_or_default(|arr| {
+                                            arr.iter()
+                                                .filter_map(Value::as_str)
+                                                .map(str::to_owned)
+                                                .collect()
+                                        });
+                                    guard.uploaded_files.push(files);
+                                    json!({})
+                                }
+                                "Runtime.callFunctionOn" => {
+                                    let decl = params["functionDeclaration"].as_str().unwrap_or("");
+                                    let return_by_value =
+                                        params["returnByValue"].as_bool().unwrap_or(true);
+                                    if !return_by_value {
+                                        // ISOLATED_FIND_NODE_HANDLE_FN
+                                        json!({
+                                            "result": {
+                                                "type": "object",
+                                                "subtype": "node",
+                                                "objectId": "obj-rich-node"
+                                            }
+                                        })
+                                    } else if decl.contains("scrollIntoView") {
+                                        // ISOLATED_LOCATE_ELEMENT_FN
+                                        guard.selector_poll_count += 1;
+                                        let ready = guard.selector_poll_count
+                                            >= guard.selector_ready_after_polls;
+                                        let spec = &params["arguments"][0]["value"];
+                                        if ready && spec["css"] != "#never-exists" {
+                                            json!({
+                                                "result": {
+                                                    "value": {
+                                                        "found": true,
+                                                        "visible": true,
+                                                        "tag": "button",
+                                                        "role": "button",
+                                                        "name": "Pay",
+                                                        "x": 150.0,
+                                                        "y": 200.0,
+                                                        "width": 120.0,
+                                                        "height": 40.0
+                                                    }
+                                                }
+                                            })
+                                        } else {
+                                            json!({ "result": { "value": { "found": false } } })
+                                        }
+                                    } else if decl.contains("scopeCss") {
+                                        // ISOLATED_CONTAINS_TEXT_FN
+                                        guard.text_poll_count += 1;
+                                        let want_text = params["arguments"][0]["value"]["text"]
+                                            .as_str()
+                                            .unwrap_or("");
+                                        let ready = guard.text_poll_count
+                                            >= guard.text_ready_after_polls
+                                            && want_text != "NEVER_APPEARS";
+                                        json!({ "result": { "value": { "found": ready } } })
+                                    } else if decl.contains("select") && decl.contains("options") {
+                                        // ISOLATED_SELECT_OPTION_FN
+                                        let crit = &params["arguments"][0]["value"];
+                                        let chosen = crit
+                                            .get("value")
+                                            .or_else(|| crit.get("label"))
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("opt-0");
+                                        json!({
+                                            "result": {
+                                                "value": {
+                                                    "ok": true,
+                                                    "selected": [{ "index": 0, "value": chosen, "label": chosen }]
+                                                }
+                                            }
+                                        })
+                                    } else if decl.contains("desiredChecked") {
+                                        // ISOLATED_SET_CHECKED_FN
+                                        let desired = params["arguments"][0]["value"]
+                                            .as_bool()
+                                            .unwrap_or(false);
+                                        json!({
+                                            "result": {
+                                                "value": {
+                                                    "ok": true,
+                                                    "checked": desired,
+                                                    "changed": true
+                                                }
+                                            }
+                                        })
+                                    } else if decl.contains("window.localStorage.setItem") {
+                                        // ISOLATED_WRITE_STORAGE_FN
+                                        let payload = &params["arguments"][0]["value"];
+                                        if let Some(arr) = payload["local_storage"].as_array() {
+                                            guard.local_storage.clone_from(arr);
+                                        }
+                                        if let Some(arr) = payload["session_storage"].as_array() {
+                                            guard.session_storage.clone_from(arr);
+                                        }
+                                        json!({ "result": { "value": { "ok": true } } })
+                                    } else if decl.contains("window.localStorage") {
+                                        // ISOLATED_READ_STORAGE_FN
+                                        json!({
+                                            "result": {
+                                                "value": {
+                                                    "origin": "https://portal.example.com",
+                                                    "local_storage": guard.local_storage,
+                                                    "session_storage": guard.session_storage
+                                                }
+                                            }
+                                        })
+                                    } else if decl.contains("imagesMissingAlt") {
+                                        // ISOLATED_DOM_A11Y_AUDIT_FN
+                                        json!({
+                                            "result": {
+                                                "value": guard.dom_a11y_supplement
+                                            }
+                                        })
+                                    } else {
+                                        // HIT_TEST
+                                        json!({ "result": { "value": 0 } })
+                                    }
+                                }
+                                "Input.dispatchMouseEvent" => {
+                                    guard.mouse_events.push(params);
+                                    json!({})
+                                }
+                                "Runtime.evaluate" => {
+                                    let expr =
+                                        params["expression"].as_str().unwrap_or("").to_owned();
+                                    guard.eval_expressions.push(expr.clone());
+                                    let val = guard
+                                        .eval_response_override
+                                        .clone()
+                                        .unwrap_or_else(|| format!("eval:{expr}"));
+                                    json!({
+                                        "result": {
+                                            "type": "string",
+                                            "value": val
+                                        }
+                                    })
+                                }
+                                "Page.captureScreenshot" => {
+                                    let b64 = base64::engine::general_purpose::STANDARD
+                                        .encode(&guard.screenshot_bytes);
+                                    json!({ "data": b64 })
+                                }
+                                "Network.getCookies" => json!({ "cookies": guard.cookies }),
+                                "Network.setCookies" => {
+                                    if let Some(list) = params["cookies"].as_array() {
+                                        guard.cookies.extend(list.iter().cloned());
+                                    }
+                                    json!({})
+                                }
+                                "Network.deleteCookies" => {
+                                    let target_name = params["name"].as_str().unwrap_or("");
+                                    guard.cookies.retain(|cookie| {
+                                        cookie["name"].as_str() != Some(target_name)
+                                    });
+                                    json!({})
+                                }
+                                "Network.clearBrowserCookies" => {
+                                    guard.cookies.clear();
+                                    json!({})
+                                }
+                                "Page.handleJavaScriptDialog" => {
+                                    guard.handled_dialogs.push(params);
+                                    json!({})
+                                }
+                                "Tracing.end" => {
+                                    let chunks = guard.trace_chunks.clone();
+                                    post_events.push(json!({
+                                        "method": "Tracing.dataCollected",
+                                        "params": { "value": chunks }
+                                    }));
+                                    post_events.push(json!({
+                                        "method": "Tracing.tracingComplete",
+                                        "params": {}
+                                    }));
+                                    json!({})
+                                }
+                                _ => json!({}),
+                            }
+                        };
+
+                        let mut resp = json!({ "id": id, "result": result });
+                        if let Some(sid) = &session_id {
+                            resp["sessionId"] = json!(sid);
+                        }
+                        if sink
+                            .send(Message::Text(resp.to_string().into()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                        for ev in post_events {
+                            if sink
+                                .send(Message::Text(ev.to_string().into()))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        Self {
+            ws_url,
+            state,
+            task,
+        }
+    }
+}
+
+impl Drop for RichMockServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn default_ax_nodes(status_text: &str) -> Vec<Value> {
+    vec![
+        json!({
+            "nodeId": "1",
+            "ignored": false,
+            "role": { "type": "role", "value": "RootWebArea" },
+            "name": { "type": "string", "value": "OMS Portal" },
+            "childIds": ["2", "3", "10"]
+        }),
+        json!({
+            "nodeId": "10",
+            "parentId": "1",
+            "ignored": false,
+            "role": { "type": "role", "value": "navigation" },
+            "name": { "type": "string", "value": "Primary Navigation" },
+            "childIds": ["11", "12", "13", "14"]
+        }),
+        json!({
+            "nodeId": "11",
+            "parentId": "10",
+            "ignored": false,
+            "role": { "type": "role", "value": "link" },
+            "name": { "type": "string", "value": "Overview Dashboard" },
+            "childIds": []
+        }),
+        json!({
+            "nodeId": "12",
+            "parentId": "10",
+            "ignored": false,
+            "role": { "type": "role", "value": "link" },
+            "name": { "type": "string", "value": "Billing and Invoices" },
+            "childIds": []
+        }),
+        json!({
+            "nodeId": "13",
+            "parentId": "10",
+            "ignored": false,
+            "role": { "type": "role", "value": "link" },
+            "name": { "type": "string", "value": "Security Settings" },
+            "childIds": []
+        }),
+        json!({
+            "nodeId": "14",
+            "parentId": "10",
+            "ignored": false,
+            "role": { "type": "role", "value": "link" },
+            "name": { "type": "string", "value": "Audit Logs" },
+            "childIds": []
+        }),
+        json!({
+            "nodeId": "2",
+            "parentId": "1",
+            "ignored": false,
+            "role": { "type": "role", "value": "main" },
+            "childIds": ["4", "5", "6", "7", "8", "9"]
+        }),
+        json!({
+            "nodeId": "3",
+            "parentId": "1",
+            "ignored": false,
+            "role": { "type": "role", "value": "contentinfo" },
+            "name": { "type": "string", "value": "Footer Copyright Notice" },
+            "childIds": []
+        }),
+        json!({
+            "nodeId": "4",
+            "parentId": "2",
+            "ignored": false,
+            "role": { "type": "role", "value": "heading" },
+            "name": { "type": "string", "value": "Checkout Summary" },
+            "properties": [{ "name": "level", "value": { "type": "integer", "value": 1 } }],
+            "childIds": []
+        }),
+        json!({
+            "nodeId": "5",
+            "parentId": "2",
+            "ignored": false,
+            "role": { "type": "role", "value": "button" },
+            "name": { "type": "string", "value": "Pay Now" },
+            "backendDOMNodeId": 201,
+            "childIds": []
+        }),
+        json!({
+            "nodeId": "6",
+            "parentId": "2",
+            "ignored": false,
+            "role": { "type": "role", "value": "paragraph" },
+            "name": { "type": "string", "value": status_text },
+            "childIds": []
+        }),
+        json!({
+            "nodeId": "7",
+            "parentId": "2",
+            "ignored": false,
+            "role": { "type": "role", "value": "checkbox" },
+            "name": { "type": "string", "value": "Accept Terms" },
+            "backendDOMNodeId": 202,
+            "childIds": []
+        }),
+        json!({
+            "nodeId": "8",
+            "parentId": "2",
+            "ignored": false,
+            "role": { "type": "role", "value": "paragraph" },
+            "name": { "type": "string", "value": "Order subtotal calculated automatically" },
+            "childIds": []
+        }),
+        json!({
+            "nodeId": "9",
+            "parentId": "2",
+            "ignored": false,
+            "role": { "type": "role", "value": "paragraph" },
+            "name": { "type": "string", "value": "Receipt will be emailed after confirmation" },
+            "childIds": []
+        }),
+    ]
+}
+
+fn portal_caps() -> Vec<CapabilitySpec> {
+    vec![
+        nav_cap("https://portal.example.com"),
+        process_cap(BROWSER_NAV_CAPABILITY_HANDLE),
+    ]
+}
+
+// ============================================================================
+// Behavior-Named Integration Tests
+// ============================================================================
+
+#[cfg(unix)]
+#[tokio::test]
+async fn managed_browser_launcher_spawns_isolated_profile_binds_loopback_and_cleans_up_on_drop() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let server = RichMockServer::start().await;
+    let temp_root = make_temp_dir("managed-launch");
+    let fake_chrome = temp_root.join("fake-chromium.sh");
+
+    // Portable POSIX /bin/sh script (dash-safe): verifies --user-data-dir and --remote-debugging-port=0,
+    // announces loopback CDP URL on stderr, and sleeps until killed.
+    let script = format!(
+        "#!/bin/sh\n\
+         printf '%s\\n' \"$@\" > \"{args_file}\"\n\
+         printf 'DevTools listening on {ws}\\n' >&2\n\
+         exec tail -f /dev/null\n",
+        args_file = temp_root.join("captured-args.txt").display(),
+        ws = server.ws_url,
+    );
+    fs::write(&fake_chrome, script).expect("write fake chromium script");
+    fs::set_permissions(&fake_chrome, fs::Permissions::from_mode(0o755)).expect("chmod +x");
+
+    let launch_cfg = ManagedBrowserLaunchConfig::default()
+        .with_executable_path(&fake_chrome)
+        .with_mode(BrowserMode::Headless)
+        .with_user_data_dir_root(&temp_root)
+        .with_startup_timeout_ms(5_000);
+
+    let config = BrowserToolConfig::managed()
+        .with_launch_config(launch_cfg)
+        .with_policy(
+            BrowserSecurityPolicy::new()
+                .with_allowed_origin("https://portal.example.com")
+                .expect("valid origin"),
+        );
+
+    let mut supervisor = BrowserSupervisor::new(config);
+    let summary = supervisor
+        .open_tab(
+            Some("auto"),
+            Some("https://portal.example.com/home"),
+            None,
+            None,
+            &[],
+        )
+        .await
+        .expect("managed auto-launch must open tab without OMS_BROWSER_CDP_URL");
+    assert_eq!(summary.url, "https://portal.example.com/home");
+    assert_eq!(
+        supervisor.managed_browser_ws_url(),
+        Some(server.ws_url.as_str())
+    );
+
+    let captured_args =
+        fs::read_to_string(temp_root.join("captured-args.txt")).expect("read captured args");
+    assert!(captured_args.contains("--remote-debugging-address=127.0.0.1"));
+    assert!(captured_args.contains("--remote-debugging-port=0"));
+    assert!(captured_args.contains("--headless=new"));
+    assert!(captured_args.contains("--user-data-dir="));
+
+    let profile_dir = captured_args
+        .lines()
+        .find_map(|line| line.strip_prefix("--user-data-dir="))
+        .map(PathBuf::from)
+        .expect("captured user-data-dir arg");
+    assert!(
+        profile_dir.exists(),
+        "isolated profile dir must exist while running"
+    );
+
+    // Switching headless -> visible cleanly tears down the managed launcher & cleans its profile dir.
+    let mode_outcome = supervisor
+        .apply_mode_change(BrowserMode::Visible)
+        .await
+        .expect("mode switch");
+    assert_eq!(mode_outcome.current_mode, BrowserMode::Visible);
+    assert!(supervisor.managed_browser_ws_url().is_none());
+    assert!(
+        !profile_dir.exists(),
+        "isolated profile dir must be removed on managed shutdown"
+    );
+
+    // Direct launcher drop also cleans up isolated user-data-dir.
+    let direct = ManagedBrowserLauncher::launch(
+        ManagedBrowserLaunchConfig::default()
+            .with_executable_path(&fake_chrome)
+            .with_user_data_dir_root(&temp_root),
+    )
+    .await
+    .expect("direct managed launch");
+    let direct_profile = direct.user_data_dir().to_path_buf();
+    assert!(direct_profile.exists());
+    drop(direct);
+    assert!(
+        !direct_profile.exists(),
+        "isolated profile dir must be removed automatically on drop"
+    );
+
+    drop(fs::remove_dir_all(&temp_root));
+}
+
+#[tokio::test]
+async fn screenshot_emits_multimodal_image_ref_saves_confined_file_and_tracks_diff() {
+    let server = RichMockServer::start().await;
+    let workspace = make_temp_dir("screenshot");
+    let tool = BrowserTool::new(
+        BrowserToolConfig::new(&server.ws_url)
+            .with_workspace_root(&workspace)
+            .with_policy(
+                BrowserSecurityPolicy::new()
+                    .with_allowed_origin("https://portal.example.com")
+                    .expect("origin"),
+            ),
+    );
+    let caps = portal_caps();
+
+    tool.execute(
+        make_invocation(
+            1,
+            BROWSER_TOOL_ID,
+            json!({ "action": "open", "url": "https://portal.example.com/checkout" }),
+            caps.clone(),
+        ),
+        make_ctx(1),
+    )
+    .await
+    .expect("open");
+
+    let shot_one = tool
+        .execute(
+            make_invocation(
+                2,
+                BROWSER_TOOL_ID,
+                json!({
+                    "action": "screenshot",
+                    "save_path": "captures/first.png",
+                    "diff": true
+                }),
+                caps.clone(),
+            ),
+            make_ctx(2),
+        )
+        .await
+        .expect("screenshot with ImageRef and confined save");
+
+    let expected_bytes = synthetic_png(800, 600, b"initial-frame-pixels");
+    let expected_digest = ContentDigest::sha256_of(&expected_bytes);
+    let expected_blob = BlobRef::from_sha256_digest(&expected_digest);
+
+    // Emits real ContentBlock::ImageRef + ToolArtifact with SHA-256 content digest and parsed dimensions!
+    assert_eq!(shot_one.content_blocks.len(), 2);
+    assert_eq!(
+        shot_one.content_blocks[1],
+        ContentBlock::ImageRef {
+            blob_ref: expected_blob.clone(),
+            media_type: "image/png".to_owned(),
+        }
+    );
+    assert_eq!(shot_one.artifacts.len(), 1);
+    assert_eq!(shot_one.artifacts[0].blob_ref, expected_blob);
+    assert_eq!(shot_one.artifacts[0].digest, expected_digest);
+    assert_eq!(shot_one.details_json["width"], 800);
+    assert_eq!(shot_one.details_json["height"], 600);
+    assert_eq!(shot_one.details_json["diff"]["changed"], true);
+    assert_eq!(shot_one.details_json["diff"]["revision"], 1);
+
+    let saved = workspace.join("captures/first.png");
+    assert_eq!(fs::read(&saved).expect("read saved png"), expected_bytes);
+
+    // Path traversal on screenshot save fails closed.
+    let escape_err = tool
+        .execute(
+            make_invocation(
+                3,
+                BROWSER_TOOL_ID,
+                json!({ "action": "screenshot", "save_path": "../escape.png" }),
+                caps.clone(),
+            ),
+            make_ctx(3),
+        )
+        .await
+        .expect_err("path traversal must fail closed");
+    assert!(matches!(escape_err, SdkError::InvalidArgument(_)));
+
+    // Identical second capture reports unchanged diff; updated PNG reports changed diff.
+    let unchanged = tool
+        .execute(
+            make_invocation(
+                4,
+                BROWSER_TOOL_ID,
+                json!({ "action": "screenshot_diff" }),
+                caps.clone(),
+            ),
+            make_ctx(4),
+        )
+        .await
+        .expect("unchanged diff");
+    assert_eq!(unchanged.details_json["diff"]["changed"], false);
+    assert_eq!(unchanged.details_json["diff"]["revision"], 1);
+
+    server.state.lock().expect("lock").screenshot_bytes =
+        synthetic_png(800, 600, b"mutated-frame-pixels");
+    let changed = tool
+        .execute(
+            make_invocation(
+                5,
+                BROWSER_TOOL_ID,
+                json!({ "action": "screenshot_diff" }),
+                caps,
+            ),
+            make_ctx(5),
+        )
+        .await
+        .expect("changed diff");
+    assert_eq!(changed.details_json["diff"]["changed"], true);
+    assert_eq!(changed.details_json["diff"]["revision"], 2);
+    assert!(changed.details_json["diff"]["diff_ratio"].as_f64().unwrap() > 0.0);
+
+    drop(fs::remove_dir_all(&workspace));
+}
+
+#[tokio::test]
+async fn rich_cdp_actions_selectors_confined_uploads_and_bounded_waits_work() {
+    let server = RichMockServer::start().await;
+    let workspace = make_temp_dir("rich-actions");
+    let sample_file = workspace.join("docs/invoice.txt");
+    fs::create_dir_all(sample_file.parent().expect("parent")).expect("mkdir");
+    fs::write(&sample_file, b"invoice-body").expect("write upload file");
+
+    let tool = BrowserTool::new(
+        BrowserToolConfig::new(&server.ws_url)
+            .with_workspace_root(&workspace)
+            .with_policy(
+                BrowserSecurityPolicy::new()
+                    .with_allowed_origin("https://portal.example.com")
+                    .expect("origin"),
+            ),
+    );
+    let caps = portal_caps();
+
+    tool.execute(
+        make_invocation(
+            1,
+            BROWSER_TOOL_ID,
+            json!({ "action": "open", "url": "https://portal.example.com/form" }),
+            caps.clone(),
+        ),
+        make_ctx(1),
+    )
+    .await
+    .expect("open");
+
+    // Hover using role selector
+    let hover = tool
+        .execute(
+            make_invocation(
+                2,
+                BROWSER_TOOL_ID,
+                json!({ "action": "hover", "selector": "role=button[name=\"Pay\" exact]" }),
+                caps.clone(),
+            ),
+            make_ctx(2),
+        )
+        .await
+        .expect("hover");
+    assert_eq!(hover.details_json["x"], 210.0);
+    assert_eq!(hover.details_json["y"], 220.0);
+
+    // Drag with stepped interpolation across iframe selector -> coordinates
+    let drag = tool
+        .execute(
+            make_invocation(
+                3,
+                BROWSER_TOOL_ID,
+                json!({
+                    "action": "drag",
+                    "from_selector": "iframe#checkout >> text=\"Pay\"",
+                    "to_x": 400.0,
+                    "to_y": 350.0,
+                    "steps": 4
+                }),
+                caps.clone(),
+            ),
+            make_ctx(3),
+        )
+        .await
+        .expect("drag");
+    assert_eq!(drag.details_json["steps"], 4);
+
+    // Wheel scroll
+    let scroll = tool
+        .execute(
+            make_invocation(
+                4,
+                BROWSER_TOOL_ID,
+                json!({ "action": "scroll", "delta_x": 0.0, "delta_y": 360.0 }),
+                caps.clone(),
+            ),
+            make_ctx(4),
+        )
+        .await
+        .expect("scroll");
+    assert_eq!(scroll.details_json["delta_y"], 360.0);
+
+    // Select option & set checked
+    let selected = tool
+        .execute(
+            make_invocation(
+                5,
+                BROWSER_TOOL_ID,
+                json!({ "action": "select_option", "selector": "select#plan", "value": "pro" }),
+                caps.clone(),
+            ),
+            make_ctx(5),
+        )
+        .await
+        .expect("select_option");
+    assert_eq!(selected.details_json["selected"][0]["value"], "pro");
+
+    let checked = tool
+        .execute(
+            make_invocation(
+                6,
+                BROWSER_TOOL_ID,
+                json!({ "action": "set_checked", "selector": "input[type=\"checkbox\"]", "checked": true }),
+                caps.clone(),
+            ),
+            make_ctx(6),
+        )
+        .await
+        .expect("set_checked");
+    assert_eq!(checked.details_json["checked"], true);
+
+    // Workspace-confined file upload succeeds; traversal outside workspace fails closed before CDP!
+    let uploaded = tool
+        .execute(
+            make_invocation(
+                7,
+                BROWSER_TOOL_ID,
+                json!({
+                    "action": "upload_file",
+                    "selector": "input[type=\"file\"]",
+                    "files": ["docs/invoice.txt"]
+                }),
+                caps.clone(),
+            ),
+            make_ctx(7),
+        )
+        .await
+        .expect("confined upload_file");
+    assert_eq!(
+        uploaded.details_json["uploaded_files"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let traversal_err = tool
+        .execute(
+            make_invocation(
+                8,
+                BROWSER_TOOL_ID,
+                json!({
+                    "action": "upload_file",
+                    "selector": "input[type=\"file\"]",
+                    "files": ["../etc/passwd"]
+                }),
+                caps.clone(),
+            ),
+            make_ctx(8),
+        )
+        .await
+        .expect_err("traversal upload must fail closed");
+    assert!(matches!(traversal_err, SdkError::InvalidArgument(_)));
+    assert_eq!(server.state.lock().expect("lock").uploaded_files.len(), 1);
+
+    // Bounded wait_for_selector & wait_for_text succeed after polling and fail cleanly on timeout.
+    {
+        let mut guard = server.state.lock().expect("lock");
+        guard.selector_poll_count = 0;
+        guard.selector_ready_after_polls = 2;
+        guard.text_poll_count = 0;
+        guard.text_ready_after_polls = 2;
+    }
+    tool.execute(
+        make_invocation(
+            9,
+            BROWSER_TOOL_ID,
+            json!({
+                "action": "wait_for_selector",
+                "selector": "css=button.ready",
+                "state": "visible",
+                "timeout_ms": 2000
+            }),
+            caps.clone(),
+        ),
+        make_ctx(9),
+    )
+    .await
+    .expect("wait_for_selector succeeds");
+
+    let sel_timeout = tool
+        .execute(
+            make_invocation(
+                10,
+                BROWSER_TOOL_ID,
+                json!({
+                    "action": "wait_for_selector",
+                    "selector": "css=#never-exists",
+                    "timeout_ms": 120
+                }),
+                caps.clone(),
+            ),
+            make_ctx(10),
+        )
+        .await
+        .expect_err("missing selector times out");
+    assert!(matches!(sel_timeout, SdkError::TimedOut(_)));
+
+    tool.execute(
+        make_invocation(
+            11,
+            BROWSER_TOOL_ID,
+            json!({
+                "action": "wait_for_text",
+                "text": "Order Confirmed",
+                "timeout_ms": 2000
+            }),
+            caps.clone(),
+        ),
+        make_ctx(11),
+    )
+    .await
+    .expect("wait_for_text succeeds");
+
+    let text_timeout = tool
+        .execute(
+            make_invocation(
+                12,
+                BROWSER_TOOL_ID,
+                json!({
+                    "action": "wait_for_text",
+                    "text": "NEVER_APPEARS",
+                    "timeout_ms": 120
+                }),
+                caps,
+            ),
+            make_ctx(12),
+        )
+        .await
+        .expect_err("missing text times out");
+    assert!(matches!(text_timeout, SdkError::TimedOut(_)));
+
+    let mouse_types: Vec<&str> = server
+        .state
+        .lock()
+        .expect("lock")
+        .mouse_events
+        .iter()
+        .filter_map(|ev| ev["type"].as_str())
+        .map(|val| match val {
+            "mouseMoved" => "mouseMoved",
+            "mousePressed" => "mousePressed",
+            "mouseReleased" => "mouseReleased",
+            "mouseWheel" => "mouseWheel",
+            _ => "other",
+        })
+        .collect();
+    assert!(mouse_types.contains(&"mouseMoved"));
+    assert!(mouse_types.contains(&"mousePressed"));
+    assert!(mouse_types.contains(&"mouseReleased"));
+    assert!(mouse_types.contains(&"mouseWheel"));
+
+    drop(fs::remove_dir_all(&workspace));
+}
+
+#[tokio::test]
+async fn console_network_har_cookies_storage_downloads_dialogs_emulation_tracing_diffs_and_a11y() {
+    let server = RichMockServer::start().await;
+    let workspace = make_temp_dir("telemetry-suite");
+    let tool = BrowserTool::new(
+        BrowserToolConfig::new(&server.ws_url)
+            .with_workspace_root(&workspace)
+            .with_policy(
+                BrowserSecurityPolicy::new()
+                    .with_allowed_origin("https://portal.example.com")
+                    .expect("origin"),
+            ),
+    );
+    let caps = portal_caps();
+
+    tool.execute(
+        make_invocation(
+            1,
+            BROWSER_TOOL_ID,
+            json!({ "action": "open", "url": "https://portal.example.com/dashboard" }),
+            caps.clone(),
+        ),
+        make_ctx(1),
+    )
+    .await
+    .expect("open");
+
+    // Configure confined download directory, then queue console, network, download, and dialog CDP events.
+    let dl_cfg = tool
+        .execute(
+            make_invocation(
+                2,
+                BROWSER_TOOL_ID,
+                json!({ "action": "downloads", "operation": "set_dir", "path": "dl" }),
+                caps.clone(),
+            ),
+            make_ctx(2),
+        )
+        .await
+        .expect("set confined download dir");
+    assert!(
+        dl_cfg.details_json["download_dir"]
+            .as_str()
+            .unwrap()
+            .ends_with("dl")
+    );
+
+    {
+        let mut guard = server.state.lock().expect("lock");
+        guard.queued_events.extend([
+            json!({
+                "method": "Runtime.consoleAPICalled",
+                "sessionId": "sess-target-1",
+                "params": {
+                    "type": "warning",
+                    "args": [{ "type": "string", "value": "deprecated-api" }]
+                }
+            }),
+            json!({
+                "method": "Network.requestWillBeSent",
+                "sessionId": "sess-target-1",
+                "params": {
+                    "requestId": "r1",
+                    "timestamp": 10.0,
+                    "type": "XHR",
+                    "request": {
+                        "url": "https://portal.example.com/api/me",
+                        "method": "GET",
+                        "headers": {
+                            "Authorization": "Bearer secret-api-jwt",
+                            "Cookie": "sid=secret-cookie",
+                            "Accept": "application/json"
+                        }
+                    }
+                }
+            }),
+            json!({
+                "method": "Network.responseReceived",
+                "sessionId": "sess-target-1",
+                "params": {
+                    "requestId": "r1",
+                    "response": {
+                        "status": 200,
+                        "statusText": "OK",
+                        "mimeType": "application/json",
+                        "headers": { "Set-Cookie": "sid=new-secret" }
+                    }
+                }
+            }),
+            json!({
+                "method": "Network.loadingFinished",
+                "sessionId": "sess-target-1",
+                "params": { "requestId": "r1", "timestamp": 10.1, "encodedDataLength": 256.0 }
+            }),
+            json!({
+                "method": "Browser.downloadWillBegin",
+                "params": {
+                    "guid": "dl-1",
+                    "url": "https://portal.example.com/report.csv",
+                    "suggestedFilename": "../../report.csv"
+                }
+            }),
+            json!({
+                "method": "Browser.downloadProgress",
+                "params": {
+                    "guid": "dl-1",
+                    "state": "completed",
+                    "totalBytes": 128.0,
+                    "receivedBytes": 128.0
+                }
+            }),
+            json!({
+                "method": "Page.javascriptDialogOpening",
+                "sessionId": "sess-target-1",
+                "params": {
+                    "type": "prompt",
+                    "message": "Enter confirmation code",
+                    "url": "https://portal.example.com/dashboard",
+                    "defaultPrompt": "1234"
+                }
+            }),
+        ]);
+    }
+
+    // Trigger one command so the mock server flushes queued CDP events, then wait deterministically
+    // for background telemetry ingestion (no flaky fixed sleeps on slow CI runners).
+    let _ = tool
+        .execute(
+            make_invocation(
+                3,
+                BROWSER_TOOL_ID,
+                json!({ "action": "snapshot_diff" }),
+                caps.clone(),
+            ),
+            make_ctx(3),
+        )
+        .await
+        .expect("initial snapshot_diff");
+    let ingest_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let dlg = tool
+            .execute(
+                make_invocation(
+                    30,
+                    BROWSER_TOOL_ID,
+                    json!({ "action": "dialog" }),
+                    caps.clone(),
+                ),
+                make_ctx(30),
+            )
+            .await
+            .expect("poll dialog ingestion");
+        if dlg.details_json["open"] == true {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < ingest_deadline,
+            "telemetry did not ingest queued CDP events within deadline"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // 1. Console & Network ring buffers + HAR export (with sensitive header redaction)
+    let console = tool
+        .execute(
+            make_invocation(
+                4,
+                BROWSER_TOOL_ID,
+                json!({ "action": "console", "level": "warn" }),
+                caps.clone(),
+            ),
+            make_ctx(4),
+        )
+        .await
+        .expect("console");
+    assert_eq!(console.details_json["entries"][0]["text"], "deprecated-api");
+
+    let net = tool
+        .execute(
+            make_invocation(
+                5,
+                BROWSER_TOOL_ID,
+                json!({ "action": "network", "status": 200 }),
+                caps.clone(),
+            ),
+            make_ctx(5),
+        )
+        .await
+        .expect("network");
+    let net_json = net.details_json.to_string();
+    assert!(!net_json.contains("secret-api-jwt"));
+    assert!(!net_json.contains("secret-cookie"));
+    assert!(!net_json.contains("new-secret"));
+    assert!(net_json.contains(REDACTED_VALUE));
+
+    let har = tool
+        .execute(
+            make_invocation(
+                6,
+                BROWSER_TOOL_ID,
+                json!({ "action": "har", "save_path": "exports/session.har" }),
+                caps.clone(),
+            ),
+            make_ctx(6),
+        )
+        .await
+        .expect("har export");
+    assert_eq!(har.details_json["har"]["log"]["version"], "1.2");
+    assert_eq!(har.details_json["entry_count"], 1);
+    let har_disk = fs::read_to_string(workspace.join("exports/session.har")).expect("read har");
+    assert!(!har_disk.contains("secret-api-jwt"));
+    assert!(!har_disk.contains("new-secret"));
+
+    // 2. Cookies & storage_state export/import (strict redaction in text/logs)
+    let cookies_out = tool
+        .execute(
+            make_invocation(
+                7,
+                BROWSER_TOOL_ID,
+                json!({ "action": "cookies", "operation": "get" }),
+                caps.clone(),
+            ),
+            make_ctx(7),
+        )
+        .await
+        .expect("get cookies");
+    let cookies_text = format!(
+        "{:?} {}",
+        cookies_out.content_blocks, cookies_out.details_json
+    );
+    assert!(!cookies_text.contains("ultra-secret-session-cookie-value"));
+    assert!(cookies_text.contains(REDACTED_VALUE));
+
+    let export_state = tool
+        .execute(
+            make_invocation(
+                8,
+                BROWSER_TOOL_ID,
+                json!({
+                    "action": "storage_state",
+                    "operation": "export",
+                    "path": "exports/state.json"
+                }),
+                caps.clone(),
+            ),
+            make_ctx(8),
+        )
+        .await
+        .expect("export storage_state");
+    let export_text = format!(
+        "{:?} {}",
+        export_state.content_blocks, export_state.details_json
+    );
+    assert!(!export_text.contains("ultra-secret-session-cookie-value"));
+    assert!(!export_text.contains("secret-local-token"));
+
+    let import_state = tool
+        .execute(
+            make_invocation(
+                9,
+                BROWSER_TOOL_ID,
+                json!({
+                    "action": "storage_state",
+                    "operation": "import",
+                    "path": "exports/state.json",
+                    "clear": true
+                }),
+                caps.clone(),
+            ),
+            make_ctx(9),
+        )
+        .await
+        .expect("import storage_state from confined file");
+    assert_eq!(import_state.details_json["cookies_imported"], 1);
+    assert_eq!(
+        import_state.details_json["loaded_origins"],
+        json!(["https://portal.example.com"])
+    );
+
+    // Cookie set targeting ungranted origin fails closed!
+    let bad_cookie = tool
+        .execute(
+            make_invocation(
+                10,
+                BROWSER_TOOL_ID,
+                json!({
+                    "action": "cookies",
+                    "operation": "set",
+                    "cookies": [{
+                        "name": "evil",
+                        "value": "x",
+                        "url": "https://evil.example.net/"
+                    }]
+                }),
+                caps.clone(),
+            ),
+            make_ctx(10),
+        )
+        .await
+        .expect_err("ungranted cookie domain must be denied");
+    assert!(matches!(bad_cookie, SdkError::CapabilityDenied(_)));
+
+    // 3. Downloads tracking sanitized strictly inside confined dir
+    let dl_list = tool
+        .execute(
+            make_invocation(
+                11,
+                BROWSER_TOOL_ID,
+                json!({ "action": "downloads", "operation": "list" }),
+                caps.clone(),
+            ),
+            make_ctx(11),
+        )
+        .await
+        .expect("list downloads");
+    assert_eq!(
+        dl_list.details_json["downloads"][0]["suggested_filename"],
+        "report.csv"
+    );
+    assert_eq!(dl_list.details_json["downloads"][0]["state"], "completed");
+    let confined_dl = Path::new(
+        dl_list.details_json["downloads"][0]["confined_path"]
+            .as_str()
+            .expect("confined_path"),
+    );
+    assert!(confined_dl.starts_with(fs::canonicalize(&workspace).expect("canon workspace")));
+
+    // 4. JS dialog inspect + accept with prompt_text + auto policy
+    let dlg_state = tool
+        .execute(
+            make_invocation(
+                12,
+                BROWSER_TOOL_ID,
+                json!({ "action": "dialog" }),
+                caps.clone(),
+            ),
+            make_ctx(12),
+        )
+        .await
+        .expect("dialog state");
+    assert_eq!(dlg_state.details_json["open"], true);
+    assert_eq!(dlg_state.details_json["dialog_type"], "prompt");
+
+    tool.execute(
+        make_invocation(
+            13,
+            BROWSER_TOOL_ID,
+            json!({ "action": "dialog", "accept": true, "prompt_text": "9999" }),
+            caps.clone(),
+        ),
+        make_ctx(13),
+    )
+    .await
+    .expect("accept dialog");
+    assert_eq!(
+        server.state.lock().expect("lock").handled_dialogs[0],
+        json!({ "accept": true, "promptText": "9999" })
+    );
+
+    // Enable auto-dismiss policy and verify an incoming confirm dialog is automatically dismissed!
+    tool.execute(
+        make_invocation(
+            131,
+            BROWSER_TOOL_ID,
+            json!({ "action": "dialog", "dialog_policy": "dismiss" }),
+            caps.clone(),
+        ),
+        make_ctx(131),
+    )
+    .await
+    .expect("set auto-dismiss dialog policy");
+    server
+        .state
+        .lock()
+        .expect("lock")
+        .queued_events
+        .push(json!({
+            "method": "Page.javascriptDialogOpening",
+            "sessionId": "sess-target-1",
+            "params": {
+                "type": "confirm",
+                "message": "Leave page?",
+                "url": "https://portal.example.com/dashboard"
+            }
+        }));
+    let _ = tool
+        .execute(
+            make_invocation(
+                132,
+                BROWSER_TOOL_ID,
+                json!({ "action": "dialog" }),
+                caps.clone(),
+            ),
+            make_ctx(132),
+        )
+        .await
+        .expect("flush dialog event");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let handled = server.state.lock().expect("lock").handled_dialogs.clone();
+        if handled.last() == Some(&json!({ "accept": false })) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "expected auto-dismissed dialog; handled_dialogs={handled:?}, recent_commands={:?}",
+            server
+                .state
+                .lock()
+                .expect("lock")
+                .commands
+                .iter()
+                .rev()
+                .take(8)
+                .collect::<Vec<_>>()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // 5. Device, geolocation, timezone, locale, dark mode, offline emulation
+    let emu = tool
+        .execute(
+            make_invocation(
+                14,
+                BROWSER_TOOL_ID,
+                json!({
+                    "action": "emulate",
+                    "device": "iPhone 14",
+                    "geolocation": { "latitude": 48.8566, "longitude": 2.3522, "accuracy": 10.0 },
+                    "timezone_id": "Europe/Paris",
+                    "locale": "fr-FR",
+                    "color_scheme": "dark",
+                    "reduced_motion": true,
+                    "offline": true
+                }),
+                caps.clone(),
+            ),
+            make_ctx(14),
+        )
+        .await
+        .expect("emulate");
+    assert_eq!(emu.details_json["device"], "iPhone 14");
+    assert_eq!(emu.details_json["timezone_id"], "Europe/Paris");
+    {
+        let guard = server.state.lock().expect("lock");
+        let methods: Vec<&str> = guard
+            .commands
+            .iter()
+            .map(|(method, _)| method.as_str())
+            .collect();
+        for expected in [
+            "Emulation.setDeviceMetricsOverride",
+            "Emulation.setUserAgentOverride",
+            "Emulation.setGeolocationOverride",
+            "Emulation.setTimezoneOverride",
+            "Emulation.setLocaleOverride",
+            "Emulation.setEmulatedMedia",
+            "Network.emulateNetworkConditions",
+        ] {
+            assert!(
+                methods.contains(&expected),
+                "missing CDP method `{expected}`"
+            );
+        }
+    }
+
+    // 6. ARIA snapshot diffing: unchanged then delta after page mutation
+    let unchanged = tool
+        .execute(
+            make_invocation(
+                15,
+                BROWSER_TOOL_ID,
+                json!({ "action": "snapshot", "diff": true }),
+                caps.clone(),
+            ),
+            make_ctx(15),
+        )
+        .await
+        .expect("unchanged snapshot diff");
+    assert_eq!(unchanged.details_json["diff"]["status"], "unchanged");
+
+    server.state.lock().expect("lock").ax_nodes = default_ax_nodes("Status: Complete");
+    let delta = tool
+        .execute(
+            make_invocation(
+                16,
+                BROWSER_TOOL_ID,
+                json!({ "action": "snapshot_diff" }),
+                caps.clone(),
+            ),
+            make_ctx(16),
+        )
+        .await
+        .expect("delta snapshot diff");
+    assert_eq!(delta.details_json["diff"]["status"], "delta");
+    assert_eq!(delta.details_json["diff"]["revision"], 2);
+    assert!(
+        delta.details_json["diff"]["delta"]
+            .as_str()
+            .unwrap()
+            .contains("+    - paragraph \"Status: Complete\"")
+    );
+
+    // 7. CDP tracing start/stop with confined file save
+    tool.execute(
+        make_invocation(
+            17,
+            BROWSER_TOOL_ID,
+            json!({ "action": "trace_start", "screenshots": true }),
+            caps.clone(),
+        ),
+        make_ctx(17),
+    )
+    .await
+    .expect("trace_start");
+
+    let trace_stop = tool
+        .execute(
+            make_invocation(
+                18,
+                BROWSER_TOOL_ID,
+                json!({ "action": "trace_stop", "save_path": "traces/perf.json" }),
+                caps.clone(),
+            ),
+            make_ctx(18),
+        )
+        .await
+        .expect("trace_stop");
+    assert_eq!(trace_stop.details_json["event_count"], 2);
+    let saved_trace: Value = serde_json::from_str(
+        &fs::read_to_string(workspace.join("traces/perf.json")).expect("read trace file"),
+    )
+    .expect("valid trace JSON");
+    assert_eq!(saved_trace["traceEvents"].as_array().unwrap().len(), 2);
+
+    // 8. A11y audit: clean page passes, degraded page reports specific WCAG findings
+    let clean_audit = tool
+        .execute(
+            make_invocation(
+                19,
+                BROWSER_TOOL_ID,
+                json!({ "action": "a11y_audit" }),
+                caps.clone(),
+            ),
+            make_ctx(19),
+        )
+        .await
+        .expect("clean a11y audit");
+    assert_eq!(clean_audit.details_json["counts"]["violations"], 0);
+
+    {
+        let mut guard = server.state.lock().expect("lock");
+        guard.ax_nodes = vec![
+            json!({
+                "nodeId": "1",
+                "ignored": false,
+                "role": { "type": "role", "value": "RootWebArea" },
+                "name": { "type": "string", "value": "" },
+                "childIds": ["2"]
+            }),
+            json!({
+                "nodeId": "2",
+                "parentId": "1",
+                "ignored": false,
+                "role": { "type": "role", "value": "button" },
+                "name": { "type": "string", "value": "" },
+                "childIds": []
+            }),
+        ];
+        guard.dom_a11y_supplement = json!({
+            "has_lang": false,
+            "duplicate_ids": ["submit-btn"],
+            "images_missing_alt": ["img[src=\"hero.png\"]"]
+        });
+    }
+    let broken_audit = tool
+        .execute(
+            make_invocation(20, BROWSER_TOOL_ID, json!({ "action": "a11y_audit" }), caps),
+            make_ctx(20),
+        )
+        .await
+        .expect("degraded a11y audit");
+    assert!(
+        broken_audit.details_json["counts"]["violations"]
+            .as_u64()
+            .unwrap()
+            >= 5
+    );
+
+    drop(fs::remove_dir_all(&workspace));
+}
+
+#[tokio::test]
+async fn browser_evaluate_tool_enforces_explicit_capability_grant_and_bounds_result_serialization()
+{
+    let server = RichMockServer::start().await;
+    let supervisor = Arc::new(tokio::sync::Mutex::new(BrowserSupervisor::new(
+        BrowserToolConfig::new(&server.ws_url).with_policy(
+            BrowserSecurityPolicy::new()
+                .with_allowed_origin("https://portal.example.com")
+                .expect("origin"),
+        ),
+    )));
+    let browser_tool = BrowserTool::from_supervisor(Arc::clone(&supervisor), &server.ws_url);
+    let eval_tool = BrowserEvaluateTool::new(Arc::clone(&supervisor)).with_max_result_bytes(128);
+
+    let nav_only = portal_caps();
+    browser_tool
+        .execute(
+            make_invocation(
+                1,
+                BROWSER_TOOL_ID,
+                json!({ "action": "open", "url": "https://portal.example.com/app" }),
+                nav_only.clone(),
+            ),
+            make_ctx(1),
+        )
+        .await
+        .expect("open tab");
+
+    // 1. Denied without explicit browser-eval grant (even with nav caps or empty caps)
+    for denied_caps in [Vec::new(), nav_only.clone()] {
+        let err = eval_tool
+            .execute(
+                make_invocation(
+                    2,
+                    BROWSER_EVALUATE_TOOL_ID,
+                    json!({ "expression": "document.title" }),
+                    denied_caps,
+                ),
+                make_ctx(2),
+            )
+            .await
+            .expect_err("browser_evaluate without explicit grant must fail closed");
+        assert!(
+            matches!(&err, SdkError::CapabilityDenied(msg) if msg.contains("EvalCapabilityDenied")),
+            "got {err:?}"
+        );
+    }
+    assert_eq!(
+        server.state.lock().expect("lock").eval_expressions,
+        [] as [String; 0]
+    );
+
+    // 2. Allowed with explicit browser-eval grant, with bounded result truncation!
+    server.state.lock().expect("lock").eval_response_override = Some("x".repeat(4096));
+    let eval_caps = vec![
+        nav_cap("https://portal.example.com"),
+        process_cap(BROWSER_EVAL_CAPABILITY_HANDLE),
+    ];
+    let ok = eval_tool
+        .execute(
+            make_invocation(
+                3,
+                BROWSER_EVALUATE_TOOL_ID,
+                json!({ "expression": "window.__hugePayload()" }),
+                eval_caps.clone(),
+            ),
+            make_ctx(3),
+        )
+        .await
+        .expect("browser_evaluate with explicit grant must succeed");
+    assert_eq!(ok.details_json["truncated"], true);
+    assert!(ok.details_json["original_bytes"].as_u64().unwrap() >= 4096);
+    assert!(ok.details_json["value"].as_str().unwrap().len() <= 128);
+
+    // 3. Oversized expression fails closed before CDP!
+    let huge_expr = "1+".repeat((MAX_EVAL_EXPRESSION_BYTES / 2) + 16);
+    let oversized_err = eval_tool
+        .execute(
+            make_invocation(
+                4,
+                BROWSER_EVALUATE_TOOL_ID,
+                json!({ "expression": huge_expr }),
+                eval_caps,
+            ),
+            make_ctx(4),
+        )
+        .await
+        .expect_err("oversized expression must be rejected");
+    assert!(matches!(oversized_err, SdkError::InvalidArgument(_)));
+}
