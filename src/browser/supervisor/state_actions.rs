@@ -10,7 +10,10 @@ use crate::{
     browser::{tab::normalize_tab_name, viewport::BrowserViewport},
     emulation::{EmulationOptions, known_device_preset_names, lookup_device_preset},
     error::BrowserError,
-    path_confinement::{resolve_confined_directory, write_confined_bytes},
+    path_confinement::{
+        resolve_confined_directory, write_confined_bytes, write_confined_private_bytes,
+    },
+    policy::NormalizedOrigin,
     storage::{
         BrowserCookie, BrowserStorageState, ISOLATED_READ_STORAGE_FN, ISOLATED_WRITE_STORAGE_FN,
         MAX_STORAGE_ENTRIES_PER_AREA, OriginStorageState, validate_cookies_for_policy,
@@ -18,7 +21,7 @@ use crate::{
     },
     telemetry::{
         ConsoleQuery, ConsoleSnapshot, DialogPolicy, DialogState, NetworkQuery, NetworkSnapshot,
-        TraceStopReport, TrackedDownload,
+        TraceStopReport, TrackedDownload, redact_sensitive_url,
     },
 };
 
@@ -97,7 +100,7 @@ impl BrowserSupervisor {
             .map_or(0, Vec::len);
         Ok(json!({
             "tab": tab_name,
-            "page_url": page_url,
+            "page_url": redact_sensitive_url(&page_url),
             "entry_count": entry_count,
             "saved_path": saved_path,
             "har": har,
@@ -137,6 +140,7 @@ impl BrowserSupervisor {
         granted_caps: &[CapabilitySpec],
     ) -> Result<usize, BrowserError> {
         let tab_name = normalize_tab_name(name);
+        let mut access = self.begin_page_access(&tab_name, granted_caps).await?;
         let fallback_url = self
             .tabs
             .get(&tab_name)
@@ -148,10 +152,9 @@ impl BrowserSupervisor {
         let fallback = (fallback_url != "about:blank").then_some(fallback_url.as_str());
         validate_cookies_for_policy(cookies, fallback, &self.config.policy, granted_caps)?;
 
-        let mut access = self.begin_page_access(&tab_name, granted_caps).await?;
         access
             .client
-            .network_set_cookies(access.session_id.as_deref(), cookies)
+            .network_set_cookies(access.session_id.as_deref(), cookies, fallback)
             .await?;
         self.check_page_origin(&tab_name, granted_caps, &mut access)
             .await?;
@@ -166,6 +169,7 @@ impl BrowserSupervisor {
         granted_caps: &[CapabilitySpec],
     ) -> Result<Value, BrowserError> {
         let tab_name = normalize_tab_name(name);
+        let mut access = self.begin_page_access(&tab_name, granted_caps).await?;
         let page_url = self
             .tabs
             .get(&tab_name)
@@ -174,7 +178,6 @@ impl BrowserSupervisor {
             })?
             .url
             .clone();
-        let mut access = self.begin_page_access(&tab_name, granted_caps).await?;
         let cleared_count = match cookie_names {
             Some(names) if !names.is_empty() => {
                 let scope_url = (page_url != "about:blank").then_some(page_url.as_str());
@@ -210,15 +213,46 @@ impl BrowserSupervisor {
     }
 
     /// Export cookies + active origin `localStorage`/`sessionStorage` as [`BrowserStorageState`],
-    /// optionally saving to a workspace-confined path.
+    /// strictly gated behind explicit high-risk `SecretUse` authority (`R19`, `CS-54`, `CS-56`)
+    /// and optionally saving to a private `0o600` file inside `storage_state_dir` outside
+    /// `workspace_root`.
     pub async fn export_storage_state(
         &mut self,
         name: Option<&str>,
         save_path: Option<&str>,
         granted_caps: &[CapabilitySpec],
     ) -> Result<(BrowserStorageState, Option<String>), BrowserError> {
+        if !self
+            .config
+            .policy
+            .has_any_storage_state_export_grant(granted_caps)
+        {
+            let tab_name = normalize_tab_name(name);
+            let hint_origin = self.tabs.get(&tab_name).and_then(|tab| tab.origin.clone());
+            self.config
+                .policy
+                .authorize_storage_state_export(hint_origin.as_ref(), granted_caps)?;
+        }
+        let private_root = if save_path.is_some() {
+            Some(self.storage_state_root()?)
+        } else {
+            None
+        };
+
         let tab_name = normalize_tab_name(name);
         let mut access = self.begin_page_access(&tab_name, granted_caps).await?;
+        let origin_before = self
+            .tabs
+            .get(&tab_name)
+            .ok_or_else(|| BrowserError::TabNotFound {
+                tab_name: tab_name.clone(),
+            })?
+            .origin
+            .clone();
+        self.config
+            .policy
+            .authorize_storage_state_export(origin_before.as_ref(), granted_caps)?;
+
         let cookies = access
             .client
             .network_get_cookies(access.session_id.as_deref(), None)
@@ -243,17 +277,40 @@ impl BrowserSupervisor {
         };
         self.check_page_origin(&tab_name, granted_caps, &mut access)
             .await?;
+        let origin_after = self
+            .tabs
+            .get(&tab_name)
+            .ok_or_else(|| BrowserError::TabNotFound {
+                tab_name: tab_name.clone(),
+            })?
+            .origin
+            .clone();
+        self.config
+            .policy
+            .authorize_storage_state_export(origin_after.as_ref(), granted_caps)?;
+        if let Some(ref storage_block) = origin_state {
+            let block_origin = NormalizedOrigin::parse(&storage_block.origin)?;
+            if origin_after.as_ref() != Some(&block_origin) {
+                return Err(BrowserError::RedirectOriginDenied {
+                    from_origin: origin_before
+                        .as_ref()
+                        .map_or("about:blank", NormalizedOrigin::as_str)
+                        .to_owned(),
+                    to_url: storage_block.origin.clone(),
+                    reason: "tab origin changed while reading web storage during export".to_owned(),
+                });
+            }
+        }
 
         let state = BrowserStorageState {
             cookies,
             origins: origin_state.into_iter().collect(),
         };
-        let saved_path = if let Some(rel) = save_path {
-            let root = self.workspace_root()?;
+        let saved_path = if let (Some(root), Some(rel)) = (private_root.as_deref(), save_path) {
             let serialized = serde_json::to_vec_pretty(&state).map_err(|error| {
                 BrowserError::InvalidArgument(format!("failed serializing storage_state: {error}"))
             })?;
-            let written = write_confined_bytes(root, rel, &serialized)?;
+            let written = write_confined_private_bytes(root, rel, &serialized)?;
             Some(written.display().to_string())
         } else {
             None
@@ -261,7 +318,9 @@ impl BrowserSupervisor {
         Ok((state, saved_path))
     }
 
-    /// Import validated [`BrowserStorageState`] cookies and current-origin web storage entries.
+    /// Import validated [`BrowserStorageState`] cookies and current-origin web storage entries,
+    /// refreshing live frame state before policy/origin checks and asserting exact origin identity
+    /// inside the isolated world before writing storage.
     pub async fn import_storage_state(
         &mut self,
         name: Option<&str>,
@@ -270,6 +329,7 @@ impl BrowserSupervisor {
         granted_caps: &[CapabilitySpec],
     ) -> Result<Value, BrowserError> {
         let tab_name = normalize_tab_name(name);
+        let mut access = self.begin_page_access(&tab_name, granted_caps).await?;
         let (page_url, current_origin) = {
             let tab = self
                 .tabs
@@ -277,36 +337,32 @@ impl BrowserSupervisor {
                 .ok_or_else(|| BrowserError::TabNotFound {
                     tab_name: tab_name.clone(),
                 })?;
-            (
-                tab.url.clone(),
-                tab.origin.as_ref().map(|origin| origin.as_str().to_owned()),
-            )
+            (tab.url.clone(), tab.origin.clone())
         };
         let fallback = (page_url != "about:blank").then_some(page_url.as_str());
 
         validate_storage_state_for_policy(state, fallback, &self.config.policy, granted_caps)?;
 
-        let mut access = self.begin_page_access(&tab_name, granted_caps).await?;
         if !state.cookies.is_empty() {
             access
                 .client
-                .network_set_cookies(access.session_id.as_deref(), &state.cookies)
+                .network_set_cookies(access.session_id.as_deref(), &state.cookies, fallback)
                 .await?;
         }
 
         let mut loaded_origins = Vec::new();
         let mut skipped_origins = Vec::new();
         for origin_block in &state.origins {
-            let matches_current = current_origin.as_deref().is_some_and(|cur| {
-                cur.eq_ignore_ascii_case(origin_block.origin.trim_end_matches('/'))
-            });
+            let block_origin = NormalizedOrigin::parse(&origin_block.origin)?;
+            let matches_current = current_origin.as_ref() == Some(&block_origin);
             if matches_current {
                 let payload = json!({
+                    "expected_origin": block_origin.as_str(),
                     "clear": clear_existing_storage,
                     "local_storage": origin_block.local_storage,
                     "session_storage": origin_block.session_storage,
                 });
-                let _ = access
+                let reply = access
                     .client
                     .call_in_isolated_world(
                         access.session_id.as_deref(),
@@ -315,6 +371,30 @@ impl BrowserSupervisor {
                         true,
                     )
                     .await?;
+                let res = reply
+                    .pointer("/result/value")
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                if res.get("ok").and_then(Value::as_bool) != Some(true) {
+                    self.check_page_origin(&tab_name, granted_caps, &mut access)
+                        .await?;
+                    if res.get("mismatch").and_then(Value::as_bool) == Some(true) {
+                        let actual = res
+                            .get("origin")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown");
+                        return Err(BrowserError::RedirectOriginDenied {
+                            from_origin: block_origin.as_str().to_owned(),
+                            to_url: actual.to_owned(),
+                            reason: "tab origin changed before web storage write; aborted to prevent cross-origin credential leakage".to_owned(),
+                        });
+                    }
+                    let reason = res
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("failed writing web storage");
+                    return Err(BrowserError::InvalidArgument(reason.to_owned()));
+                }
                 loaded_origins.push(origin_block.origin.clone());
             } else {
                 skipped_origins.push(origin_block.origin.clone());
@@ -618,6 +698,19 @@ impl BrowserSupervisor {
     ) -> Result<TraceStopReport, BrowserError> {
         let tab_name = normalize_tab_name(name);
         let mut access = self.begin_page_access(&tab_name, granted_caps).await?;
+        let is_active = self
+            .tabs
+            .get(&tab_name)
+            .ok_or_else(|| BrowserError::TabNotFound {
+                tab_name: tab_name.clone(),
+            })?
+            .telemetry
+            .is_trace_active();
+        if !is_active {
+            return Err(BrowserError::InvalidArgument(
+                "no active CDP trace on this tab; call `trace_start` first".to_owned(),
+            ));
+        }
         access
             .client
             .tracing_end(access.session_id.as_deref())

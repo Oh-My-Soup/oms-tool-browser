@@ -227,12 +227,52 @@ fn format_host_for_url(host: &str) -> String {
     }
 }
 
+/// Resolve a cookie to a concrete host-only URL for CDP `Network.setCookies` so Chromium creates
+/// a host-only cookie (never passing `domain`, which Chromium stores as a wildcard `.domain`
+/// cookie) and populates `fallback_url` when both `url` and `domain` are omitted.
+pub(crate) fn resolve_host_only_cookie_url(
+    cookie: &BrowserCookie,
+    fallback_url: Option<&str>,
+) -> Result<String, BrowserError> {
+    if let Some(raw_url) = cookie
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|val| !val.is_empty())
+    {
+        return Ok(raw_url.to_owned());
+    }
+    if let Some(raw_domain) = cookie
+        .domain
+        .as_deref()
+        .map(str::trim)
+        .filter(|val| !val.is_empty())
+    {
+        if raw_domain.starts_with('.') {
+            return Err(BrowserError::OriginNotGranted {
+                origin: format!("*.{}", raw_domain.trim_start_matches('.')),
+                url: raw_domain.to_owned(),
+            });
+        }
+        let scheme = if cookie.secure { "https" } else { "http" };
+        let host = format_host_for_url(raw_domain);
+        return Ok(format!("{scheme}://{host}/"));
+    }
+    if let Some(page_url) = fallback_url.map(str::trim).filter(|val| !val.is_empty()) {
+        return Ok(page_url.to_owned());
+    }
+    Err(BrowserError::InvalidArgument(format!(
+        "cookie `{}` requires `url`, `domain`, or an active page URL",
+        cookie.name
+    )))
+}
+
 /// Authorize a cookie target URL and enforce scheme / `secure` flag alignment (`R13`, `B5`, `CS-34`).
 ///
 /// - Rejects opaque (`data:`) URLs for cookies.
 /// - Rejects `http://` URLs combined with `secure: true`.
-/// - When an `https://` URL is combined with `secure: false`, a browser transmits that cookie over
-///   plaintext `http://` too, so the corresponding `http://` origin MUST also be authorized.
+/// - When `secure: false`, browsers transmit that cookie over BOTH `http://` and `https://` for
+///   that host, so BOTH schemes MUST be authorized.
 fn authorize_cookie_url(
     cookie_name: &str,
     raw_url: &str,
@@ -256,9 +296,17 @@ fn authorize_cookie_url(
             origin.as_str()
         )));
     }
-    if origin.scheme() == "https" && !secure {
-        let http_counterpart = format!("http://{}/", format_host_for_url(origin.host()));
-        policy.authorize_initial_navigation(&http_counterpart, granted_caps)?;
+    if !secure {
+        let counterpart_scheme = if origin.scheme() == "https" {
+            "http"
+        } else {
+            "https"
+        };
+        let counterpart = format!(
+            "{counterpart_scheme}://{}/",
+            format_host_for_url(origin.host())
+        );
+        policy.authorize_initial_navigation(&counterpart, granted_caps)?;
     }
     Ok(origin)
 }
@@ -345,6 +393,11 @@ fn authorize_cookie_domain(
             "cookie `{cookie_name}` `domain` could not be resolved to an HTTP(S) origin"
         )));
     };
+    if !secure {
+        // Non-`Secure` cookies are transmitted over both `http://` and `https://` for this host.
+        let https_counterpart = format!("https://{host_for_url}/");
+        policy.authorize_initial_navigation(&https_counterpart, granted_caps)?;
+    }
     Ok(origin)
 }
 
@@ -536,10 +589,29 @@ pub(crate) const ISOLATED_READ_STORAGE_FN: &str = r#"function (maxEntries) {
   };
 }"#;
 
-/// Static isolated-world JS helper writing entries into `localStorage` and `sessionStorage`.
+/// Static isolated-world JS helper writing entries into `localStorage` and `sessionStorage`
+/// only when the live document origin strictly matches `payload.expected_origin`.
 pub(crate) const ISOLATED_WRITE_STORAGE_FN: &str = r#"function (payload) {
   const origin = window.location?.origin;
   if (!origin || origin === "null") return { ok: false, error: "opaque origin" };
+  if (!payload || typeof payload.expected_origin !== "string" || !payload.expected_origin) {
+    return { ok: false, error: "missing expected_origin" };
+  }
+  let expectedOrigin;
+  try {
+    expectedOrigin = new URL(payload.expected_origin).origin;
+  } catch {
+    return { ok: false, error: "invalid expected_origin" };
+  }
+  if (origin !== expectedOrigin) {
+    return {
+      ok: false,
+      mismatch: true,
+      origin,
+      expected_origin: expectedOrigin,
+      error: "live document origin does not match expected_origin",
+    };
+  }
   if (payload.clear) {
     window.localStorage.clear();
     window.sessionStorage.clear();
@@ -743,5 +815,71 @@ mod tests {
         let name_err = validate_storage_state_for_policy(&big_name_state, None, &policy, &[])
             .expect_err("oversized session_storage key must be rejected");
         assert!(matches!(name_err, BrowserError::InvalidArgument(_)));
+    }
+
+    #[test]
+    fn non_secure_cookie_domain_and_url_require_both_http_and_https_authorization() {
+        let http_only_policy = BrowserSecurityPolicy::new()
+            .with_allowed_origin("http://portal.example.com")
+            .expect("http origin");
+
+        let mut domain_cookie = base_cookie();
+        domain_cookie.domain = Some("portal.example.com".to_owned());
+        domain_cookie.secure = false;
+        assert!(matches!(
+            validate_cookies_for_policy(&[domain_cookie.clone()], None, &http_only_policy, &[]),
+            Err(BrowserError::OriginNotGranted { .. })
+        ));
+
+        let mut url_cookie = base_cookie();
+        url_cookie.url = Some("http://portal.example.com/app".to_owned());
+        url_cookie.secure = false;
+        assert!(matches!(
+            validate_cookies_for_policy(&[url_cookie.clone()], None, &http_only_policy, &[]),
+            Err(BrowserError::OriginNotGranted { .. })
+        ));
+
+        let both_schemes = http_only_policy
+            .with_allowed_origin("https://portal.example.com")
+            .expect("https origin");
+        validate_cookies_for_policy(&[domain_cookie], None, &both_schemes, &[])
+            .expect("non-secure domain cookie allowed when both http and https are granted");
+        validate_cookies_for_policy(&[url_cookie], None, &both_schemes, &[])
+            .expect("non-secure http url cookie allowed when both http and https are granted");
+    }
+
+    #[test]
+    fn host_only_cookie_url_resolution_synthesizes_url_from_domain_or_fallback() {
+        let mut from_domain = base_cookie();
+        from_domain.domain = Some("portal.example.com".to_owned());
+        from_domain.secure = true;
+        assert_eq!(
+            resolve_host_only_cookie_url(&from_domain, None).expect("from secure domain"),
+            "https://portal.example.com/"
+        );
+
+        from_domain.secure = false;
+        assert_eq!(
+            resolve_host_only_cookie_url(&from_domain, None).expect("from non-secure domain"),
+            "http://portal.example.com/"
+        );
+
+        let fallback_only = base_cookie();
+        assert_eq!(
+            resolve_host_only_cookie_url(&fallback_only, Some("https://portal.example.com/home"))
+                .expect("from fallback"),
+            "https://portal.example.com/home"
+        );
+        assert!(resolve_host_only_cookie_url(&fallback_only, None).is_err());
+
+        let mut leading_dot = base_cookie();
+        leading_dot.domain = Some(".portal.example.com".to_owned());
+        assert!(matches!(
+            resolve_host_only_cookie_url(&leading_dot, None),
+            Err(BrowserError::OriginNotGranted { .. })
+        ));
+
+        assert!(ISOLATED_WRITE_STORAGE_FN.contains("payload.expected_origin"));
+        assert!(ISOLATED_WRITE_STORAGE_FN.contains("origin !== expectedOrigin"));
     }
 }

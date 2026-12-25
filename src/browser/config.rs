@@ -65,12 +65,16 @@ pub struct BrowserToolConfig {
     #[serde(default)]
     pub launch_config: ManagedBrowserLaunchConfig,
     /// Workspace root directory confining local file uploads (`upload_file`), screenshot saves,
-    /// HAR exports, storage state saves, and trace files (`CS-34`).
+    /// HAR exports, and trace files (`CS-34`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_root: Option<PathBuf>,
     /// Dedicated confined directory for browser downloads (`None` falls back to `workspace_root`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub download_dir: Option<PathBuf>,
+    /// Dedicated private directory (`0o700` dir / `0o600` files on Unix) outside `workspace_root`
+    /// and outside any git repository for persisting raw `storage_state` session credentials.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_state_dir: Option<PathBuf>,
 }
 
 impl Default for BrowserToolConfig {
@@ -87,6 +91,7 @@ impl Default for BrowserToolConfig {
             launch_config: ManagedBrowserLaunchConfig::default(),
             workspace_root: None,
             download_dir: None,
+            storage_state_dir: None,
         }
     }
 }
@@ -158,6 +163,11 @@ impl BrowserToolConfig {
 
     pub fn with_download_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.download_dir = Some(dir.into());
+        self
+    }
+
+    pub fn with_storage_state_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.storage_state_dir = Some(dir.into());
         self
     }
 }

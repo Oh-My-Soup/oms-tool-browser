@@ -16,7 +16,7 @@ use crate::{
     error::BrowserError,
     selectors::{
         BrowserSelector, ISOLATED_CONTAINS_TEXT_FN, ISOLATED_NODE_CONTAINS_TEXT_FN,
-        parse_browser_selector,
+        ISOLATED_NODE_IS_CONNECTED_FN, parse_browser_selector,
     },
 };
 
@@ -86,19 +86,61 @@ impl BrowserSupervisor {
                             WaitSelectorState::Hidden | WaitSelectorState::Detached
                         ),
                         Some(entry) => {
-                            let visible = match entry.backend_node_id {
-                                Some(bid) => !access
-                                    .client
-                                    .dom_get_content_quads(access.session_id.as_deref(), bid)
-                                    .await?
-                                    .is_empty(),
-                                None => entry.bounds.is_some(),
+                            let (attached, visible) = match entry.backend_node_id {
+                                Some(bid) => {
+                                    let resolved = access
+                                        .client
+                                        .dom_resolve_node(access.session_id.as_deref(), bid)
+                                        .await;
+                                    let is_attached = match resolved {
+                                        Ok(obj) if obj.object_id.is_some() => {
+                                            match access
+                                                .client
+                                                .call_function_on_backend_node(
+                                                    access.session_id.as_deref(),
+                                                    bid,
+                                                    ISOLATED_NODE_IS_CONNECTED_FN,
+                                                    Vec::new(),
+                                                    true,
+                                                )
+                                                .await
+                                            {
+                                                Ok(reply) => reply
+                                                    .pointer("/result/value")
+                                                    .and_then(Value::as_bool)
+                                                    .unwrap_or(true),
+                                                Err(BrowserError::CdpProtocol { .. }) => false,
+                                                Err(error) => return Err(error),
+                                            }
+                                        }
+                                        Ok(_) | Err(BrowserError::CdpProtocol { .. }) => false,
+                                        Err(error) => return Err(error),
+                                    };
+                                    let is_visible = if is_attached
+                                        && matches!(
+                                            state,
+                                            WaitSelectorState::Visible | WaitSelectorState::Hidden
+                                        ) {
+                                        !access
+                                            .client
+                                            .dom_get_content_quads(
+                                                access.session_id.as_deref(),
+                                                bid,
+                                            )
+                                            .await?
+                                            .is_empty()
+                                    } else {
+                                        false
+                                    };
+                                    (is_attached, is_visible)
+                                }
+                                None => (true, entry.bounds.is_some()),
                             };
                             match state {
-                                WaitSelectorState::Attached => true,
-                                WaitSelectorState::Visible => visible,
-                                WaitSelectorState::Hidden => !visible,
-                                WaitSelectorState::Detached => false,
+                                WaitSelectorState::Attached => attached,
+                                WaitSelectorState::Visible => attached && visible,
+                                WaitSelectorState::Hidden => !attached || !visible,
+                                WaitSelectorState::Detached => !attached,
                             }
                         }
                     }
@@ -189,7 +231,7 @@ impl BrowserSupervisor {
                             aria_ref: aria_ref.clone(),
                         })?;
                     if let Some(bid) = target.backend_node_id {
-                        let reply = access
+                        match access
                             .client
                             .call_function_on_backend_node(
                                 access.session_id.as_deref(),
@@ -198,16 +240,22 @@ impl BrowserSupervisor {
                                 vec![json!({ "text": text, "exact": options.exact })],
                                 true,
                             )
-                            .await?;
-                        let attached = reply
-                            .pointer("/result/value/found")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false);
-                        let vis = reply
-                            .pointer("/result/value/visible")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(attached);
-                        (attached, vis)
+                            .await
+                        {
+                            Ok(reply) => {
+                                let attached = reply
+                                    .pointer("/result/value/found")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false);
+                                let vis = reply
+                                    .pointer("/result/value/visible")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(attached);
+                                (attached, vis)
+                            }
+                            Err(BrowserError::CdpProtocol { .. }) => (false, false),
+                            Err(error) => return Err(error),
+                        }
                     } else {
                         let needle = text.trim();
                         let hay = target.value.as_deref().unwrap_or(target.name.as_str());

@@ -361,6 +361,219 @@ pub fn resolve_confined_write_path(root: &Path, raw_path: &str) -> Result<PathBu
     Ok(join_relative_segments(&canonical_root, &rel_str))
 }
 
+/// Validate a private raw-credential storage root (`storage_state_dir`), requiring it to be
+/// an accessible non-symlink directory strictly outside `workspace_root` (no containment in
+/// either direction) and outside any git repository (`CS-54`, `R19`).
+pub fn validate_private_storage_root(
+    storage_root: &Path,
+    workspace_root: Option<&Path>,
+) -> Result<PathBuf, BrowserError> {
+    let canonical_storage = canonicalize_confinement_root(storage_root)?;
+    if let Some(ws_root) = workspace_root {
+        let canonical_ws =
+            canonicalize_confinement_root(ws_root).or_else(|_| make_absolute_root(ws_root))?;
+        if canonical_storage.starts_with(&canonical_ws)
+            || canonical_ws.starts_with(&canonical_storage)
+        {
+            return Err(BrowserError::InvalidArgument(
+                "private `storage_state_dir` must be strictly outside `workspace_root`".to_owned(),
+            ));
+        }
+    }
+    for ancestor in canonical_storage.ancestors() {
+        if ancestor.join(".git").exists() {
+            return Err(BrowserError::InvalidArgument(
+                "private `storage_state_dir` must not reside inside a git repository".to_owned(),
+            ));
+        }
+    }
+    Ok(canonical_storage)
+}
+
+/// Atomically write raw credential `bytes` strictly beneath a private root directory (`0o700`
+/// directories and `0o600` file permissions on Unix) without ever placing secret bytes on disk
+/// with looser permissions (`CS-19`, `CS-34`, `CS-37`, `CS-54`, `R19`).
+pub fn write_confined_private_bytes(
+    root: &Path,
+    raw_path: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, BrowserError> {
+    if bytes.len() > MAX_CONFINED_WRITE_BYTES {
+        return Err(BrowserError::InvalidArgument(format!(
+            "output payload ({} bytes) exceeds maximum confined write size ({MAX_CONFINED_WRITE_BYTES} bytes)",
+            bytes.len()
+        )));
+    }
+    let (canonical_root, rel_str) = resolve_confined_relative(root, raw_path, false)?;
+    reject_reserved_metadata_components(&rel_str, raw_path)?;
+    let confined = ConfinedRoot::open(&canonical_root).map_err(|error| {
+        BrowserError::InvalidArgument(format!(
+            "confinement root `{}` is unavailable: {error}",
+            root.display()
+        ))
+    })?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+
+        // Lock down the private root directory itself to owner-only (`0o700`).
+        fs::set_permissions(&canonical_root, fs::Permissions::from_mode(0o700)).map_err(
+            |error| {
+                BrowserError::InvalidArgument(format!(
+                    "failed enforcing 0o700 permissions on private storage root: {error}"
+                ))
+            },
+        )?;
+
+        // Create missing intermediate directories one validated component at a time with `0o700`.
+        let segments: Vec<&str> = rel_str.split('/').collect();
+        let mut prefix = String::new();
+        let mut current_dir = canonical_root.clone();
+        for segment in segments.iter().take(segments.len().saturating_sub(1)) {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(segment);
+            current_dir.push(segment);
+            match confined.stat_entry(&prefix) {
+                Ok(info) if info.kind == EntryKind::Directory => {
+                    fs::set_permissions(&current_dir, fs::Permissions::from_mode(0o700)).map_err(
+                        |error| {
+                            BrowserError::InvalidArgument(format!(
+                                "failed enforcing 0o700 permissions on `{prefix}`: {error}"
+                            ))
+                        },
+                    )?;
+                }
+                Ok(_) => {
+                    return Err(BrowserError::InvalidArgument(format!(
+                        "private storage parent `{prefix}` is not a directory"
+                    )));
+                }
+                Err(FsSafeError::NotFound { .. }) => {
+                    let mut builder = fs::DirBuilder::new();
+                    builder.mode(0o700);
+                    match builder.create(&current_dir) {
+                        Ok(()) => {}
+                        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                        Err(error) => {
+                            return Err(BrowserError::InvalidArgument(format!(
+                                "failed creating private directory `{prefix}`: {error}"
+                            )));
+                        }
+                    }
+                    let verified = confined.stat_entry(&prefix).map_err(|error| {
+                        BrowserError::InvalidArgument(format!(
+                            "failed verifying private directory `{prefix}`: {error}"
+                        ))
+                    })?;
+                    if verified.kind != EntryKind::Directory {
+                        return Err(BrowserError::InvalidArgument(format!(
+                            "private directory `{prefix}` resolved to a non-directory"
+                        )));
+                    }
+                    fs::set_permissions(&current_dir, fs::Permissions::from_mode(0o700)).map_err(
+                        |error| {
+                            BrowserError::InvalidArgument(format!(
+                                "failed enforcing 0o700 permissions on `{prefix}`: {error}"
+                            ))
+                        },
+                    )?;
+                }
+                Err(error) => {
+                    return Err(BrowserError::InvalidArgument(format!(
+                        "private storage parent `{prefix}` is invalid: {error}"
+                    )));
+                }
+            }
+        }
+
+        // Ensure target exists as an empty `0o600` regular file (or tighten an existing regular
+        // file via `fchmod` on a verified `O_NOFOLLOW` descriptor) BEFORE writing any secret byte,
+        // so `ConfinedRoot::write_file_atomic` preserves `0o600` on its exclusive temp file too.
+        match confined.stat_entry(&rel_str) {
+            Ok(info) if info.kind == EntryKind::File => {}
+            Ok(_) => {
+                return Err(BrowserError::InvalidArgument(format!(
+                    "private output path `{raw_path}` is not a regular file"
+                )));
+            }
+            Err(FsSafeError::NotFound { .. }) => {
+                confined
+                    .write_file_atomic(&rel_str, &[], false, false)
+                    .map_err(|error| {
+                        BrowserError::InvalidArgument(format!(
+                            "failed preparing private file `{raw_path}`: {error}"
+                        ))
+                    })?;
+            }
+            Err(error) => {
+                return Err(BrowserError::InvalidArgument(format!(
+                    "failed inspecting private file `{raw_path}`: {error}"
+                )));
+            }
+        }
+
+        let placeholder = confined.open_file_readonly(&rel_str).map_err(|error| {
+            BrowserError::InvalidArgument(format!(
+                "failed opening private file `{raw_path}` to enforce permissions: {error}"
+            ))
+        })?;
+        placeholder
+            .set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|error| {
+                BrowserError::InvalidArgument(format!(
+                    "failed enforcing 0o600 permissions on `{raw_path}`: {error}"
+                ))
+            })?;
+        drop(placeholder);
+
+        confined
+            .write_file_atomic(&rel_str, bytes, false, true)
+            .map_err(|error| {
+                BrowserError::InvalidArgument(format!(
+                    "failed writing private file `{raw_path}`: {error}"
+                ))
+            })?;
+
+        let verified = confined.open_file_readonly(&rel_str).map_err(|error| {
+            BrowserError::InvalidArgument(format!(
+                "failed verifying written private file `{raw_path}`: {error}"
+            ))
+        })?;
+        let mode = verified
+            .metadata()
+            .map_err(|error| {
+                BrowserError::InvalidArgument(format!(
+                    "failed reading metadata for private file `{raw_path}`: {error}"
+                ))
+            })?
+            .permissions()
+            .mode()
+            & 0o777;
+        drop(verified);
+        if mode != 0o600 {
+            return Err(BrowserError::InvalidArgument(format!(
+                "private file `{raw_path}` has unexpected permissions {mode:#o}; expected 0o600"
+            )));
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        confined
+            .write_file_atomic(&rel_str, bytes, true, true)
+            .map_err(|error| {
+                BrowserError::InvalidArgument(format!(
+                    "failed writing private file `{raw_path}`: {error}"
+                ))
+            })?;
+    }
+
+    Ok(join_relative_segments(&canonical_root, &rel_str))
+}
+
 /// Atomically write `bytes` to a workspace-confined file path via
 /// [`ConfinedRoot::write_file_atomic`], creating intermediate subdirectories strictly inside
 /// `root` and enforcing [`MAX_CONFINED_WRITE_BYTES`] (`CS-19`, `CS-34`, `CS-37`).
@@ -647,5 +860,66 @@ mod tests {
         assert_eq!(sanitize_download_filename("NUL"), "download.bin");
 
         drop(fs::remove_dir_all(&root));
+    }
+
+    #[test]
+    fn private_storage_root_rejects_workspace_overlap_and_git_repo_ancestors() {
+        let workspace = temp_workspace("priv-ws");
+        let outside = temp_workspace("priv-outside");
+        let nested_in_ws = workspace.join("nested-state");
+        fs::create_dir_all(&nested_in_ws).expect("nested");
+
+        assert!(validate_private_storage_root(&workspace, Some(&workspace)).is_err());
+        assert!(validate_private_storage_root(&nested_in_ws, Some(&workspace)).is_err());
+        let parent_of_ws = workspace.parent().expect("parent");
+        assert!(validate_private_storage_root(parent_of_ws, Some(&workspace)).is_err());
+
+        let git_repo = temp_workspace("priv-git");
+        fs::create_dir_all(git_repo.join(".git")).expect("mkdir .git");
+        let inside_git = git_repo.join("state");
+        fs::create_dir_all(&inside_git).expect("mkdir state");
+        assert!(validate_private_storage_root(&inside_git, Some(&workspace)).is_err());
+
+        let valid = validate_private_storage_root(&outside, Some(&workspace))
+            .expect("disjoint non-git private dir must succeed");
+        let written = write_confined_private_bytes(&valid, "sessions/portal.json", b"{\"ok\":1}")
+            .expect("write private bytes");
+        assert_eq!(
+            read_confined_bytes_bounded(&valid, "sessions/portal.json", 1024).expect("read"),
+            b"{\"ok\":1}"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let file_mode = fs::metadata(&written)
+                .expect("file meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(file_mode, 0o600, "private file must have 0o600 permissions");
+            let parent_mode = fs::metadata(written.parent().expect("parent"))
+                .expect("dir meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                parent_mode, 0o700,
+                "private parent directory must have 0o700 permissions"
+            );
+            let root_mode = fs::metadata(&valid)
+                .expect("root meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                root_mode, 0o700,
+                "private root directory must have 0o700 permissions"
+            );
+        }
+
+        drop(fs::remove_dir_all(&workspace));
+        drop(fs::remove_dir_all(&outside));
+        drop(fs::remove_dir_all(&git_repo));
     }
 }

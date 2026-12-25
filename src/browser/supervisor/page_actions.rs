@@ -14,6 +14,7 @@ use crate::{
     browser::{
         key_input::{dispatch_named_key, dispatch_text_keys},
         tab::{PageAccess, normalize_tab_name},
+        tool::MAX_EVAL_RESULT_BYTES,
         viewport::{
             COORDINATE_SAFE_VIEWPORT_HEIGHT, COORDINATE_SAFE_VIEWPORT_WIDTH,
             validate_viewport_point,
@@ -187,6 +188,8 @@ impl BrowserSupervisor {
             .filter_map(|piece| piece.click_point(viewport.width, viewport.height))
             .collect();
         let Some(&first) = points.first() else {
+            self.check_page_origin(tab_name, granted_caps, access)
+                .await?;
             return Err(BrowserError::InvalidArgument(format!(
                 "`{canonical_ref}` is not visible, so it cannot be clicked"
             )));
@@ -401,6 +404,18 @@ impl BrowserSupervisor {
         expression: &str,
         granted_caps: &[CapabilitySpec],
     ) -> Result<Value, BrowserError> {
+        self.evaluate_js_with_limit(name, expression, MAX_EVAL_RESULT_BYTES, granted_caps)
+            .await
+    }
+
+    /// Evaluate JavaScript in the page with an explicit result/exception byte ceiling (`CS-37`).
+    pub(crate) async fn evaluate_js_with_limit(
+        &mut self,
+        name: Option<&str>,
+        expression: &str,
+        max_result_bytes: usize,
+        granted_caps: &[CapabilitySpec],
+    ) -> Result<Value, BrowserError> {
         // Mandatory security check BEFORE touching CDP or inspecting arguments (`R13`)!
         self.config.policy.authorize_evaluate(granted_caps)?;
 
@@ -426,9 +441,20 @@ impl BrowserSupervisor {
             .await?;
 
         if let Some(exc) = eval_res.exception_text {
+            let limit = max_result_bytes.clamp(64, MAX_EVAL_RESULT_BYTES);
+            let message = if exc.len() <= limit {
+                format!("Runtime.evaluate threw exception: {exc}")
+            } else {
+                let kept = exc.floor_char_boundary(limit);
+                let omitted = exc.len().saturating_sub(kept);
+                format!(
+                    "Runtime.evaluate threw exception: {}\n[exception truncated: {omitted} bytes omitted]",
+                    exc.get(..kept).unwrap_or_default()
+                )
+            };
             return Err(BrowserError::CdpProtocol {
                 code: None,
-                message: format!("Runtime.evaluate threw exception: {exc}"),
+                message,
             });
         }
 

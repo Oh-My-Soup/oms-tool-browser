@@ -463,7 +463,8 @@ macro_rules! isolated_selector_core_js {
 
 /// Static isolated-world JS helper resolving a [`BrowserSelector`] JSON payload into a DOM element
 /// (including `role=`, `text=`, `css=`, and same-origin `iframe_chain` traversal) and returning
-/// click/visibility geometry AFTER any requested scrolling completes.
+/// click/visibility geometry AFTER any requested scrolling completes, clipped strictly to all
+/// ancestor iframe content viewports.
 pub(crate) const ISOLATED_LOCATE_ELEMENT_FN: &str = concat!(
     "function (selectorSpec, options) {\n",
     isolated_selector_core_js!(),
@@ -483,25 +484,137 @@ pub(crate) const ISOLATED_LOCATE_ELEMENT_FN: &str = concat!(
   }
   let offsetX = 0;
   let offsetY = 0;
+  let clipLeft = -Infinity;
+  let clipTop = -Infinity;
+  let clipRight = Infinity;
+  let clipBottom = Infinity;
   for (const frameEl of resolved.frameElements) {
     const frameRect = frameEl.getBoundingClientRect();
-    offsetX += frameRect.left + (frameEl.clientLeft || 0);
-    offsetY += frameRect.top + (frameEl.clientTop || 0);
+    const contentLeft = offsetX + frameRect.left + (frameEl.clientLeft || 0);
+    const contentTop = offsetY + frameRect.top + (frameEl.clientTop || 0);
+    const contentWidth = frameEl.clientWidth > 0 ? frameEl.clientWidth : Math.max(0, frameRect.width - (frameEl.clientLeft || 0));
+    const contentHeight = frameEl.clientHeight > 0 ? frameEl.clientHeight : Math.max(0, frameRect.height - (frameEl.clientTop || 0));
+    clipLeft = Math.max(clipLeft, contentLeft);
+    clipTop = Math.max(clipTop, contentTop);
+    clipRight = Math.min(clipRight, contentLeft + contentWidth);
+    clipBottom = Math.min(clipBottom, contentTop + contentHeight);
+    offsetX = contentLeft;
+    offsetY = contentTop;
   }
-  const rect = el.getBoundingClientRect();
+  const clipBox = (r) => {
+    const rawLeft = offsetX + r.left;
+    const rawTop = offsetY + r.top;
+    const rawRight = rawLeft + r.width;
+    const rawBottom = rawTop + r.height;
+    const left = Math.max(rawLeft, clipLeft);
+    const top = Math.max(rawTop, clipTop);
+    const right = Math.min(rawRight, clipRight);
+    const bottom = Math.min(rawBottom, clipBottom);
+    return { x: left, y: top, width: Math.max(0, right - left), height: Math.max(0, bottom - top) };
+  };
+  const rect = clipBox(el.getBoundingClientRect());
+  const rects = [];
+  if (typeof el.getClientRects === "function") {
+    const rawRects = el.getClientRects();
+    for (let idx = 0; idx < rawRects.length && idx < 64; idx += 1) {
+      const clipped = clipBox(rawRects[idx]);
+      if (clipped.width > 0 && clipped.height > 0) rects.push(clipped);
+    }
+  }
+  const inFrameClip = rect.width > 0 && rect.height > 0;
   return {
     found: true,
-    visible: isVisible(el) && resolved.frameElements.every(isVisible),
+    visible: isVisible(el) && resolved.frameElements.every(isVisible) && inFrameClip,
     tag: (el.localName || "").toLowerCase(),
     role: implicitRole(el),
     name: accessibleName(el).slice(0, 200),
-    x: offsetX + rect.left,
-    y: offsetY + rect.top,
+    x: rect.x,
+    y: rect.y,
     width: rect.width,
     height: rect.height,
+    rects,
   };
 }"#
 );
+
+/// Static isolated-world JS helper performing `elementsFromPoint` occlusion hit-testing for a
+/// resolved [`BrowserSelector`] (including every ancestor iframe boundary and shadow DOM / label
+/// forwarding). Returns the index of the first reached point or the sanitized occluding tag.
+pub(crate) const ISOLATED_SELECTOR_HIT_TEST_FN: &str = concat!(
+    "function (selectorSpec, points) {\n",
+    isolated_selector_core_js!(),
+    r#"
+  const formatHit = (hit) => {
+    if (!hit) return "nothing";
+    const attributes = ["id", "class"]
+      .filter((name) => hit.hasAttribute?.(name))
+      .map((name) => ` ${name}="${hit.getAttribute(name)}"`);
+    return `<${hit.localName}${attributes.join("")}>`.slice(0, 120).replace(/[^ -~]/g, "?");
+  };
+  const holds = (node, hit) =>
+    node.contains(hit) ||
+    [node, ...(node.querySelectorAll?.("slot") ?? [])].some((slot) =>
+      slot.assignedNodes?.().some((assigned) => holds(assigned, hit)),
+    );
+  const topHitAt = (root, x, y) => {
+    const hosts = [];
+    for (let { host } = root; host; { host } = host.getRootNode()) hosts.push(host);
+    return root.elementsFromPoint(x, y).find((element) => !hosts.includes(element));
+  };
+  const resolved = resolveSelector(selectorSpec);
+  if (!resolved.el) return "nothing";
+  const el = resolved.el;
+  const isElement = el.nodeType === 1 && !el.nodeName.startsWith("::");
+  const target = isElement ? el : (el.element ?? el.parentNode);
+  if (!target) return "nothing";
+  const targetRoot = target.getRootNode();
+  const labels = [...(target.labels ?? [])];
+  const controls = "label, a[href], button, input, select, textarea";
+  const testPoint = ([vx, vy]) => {
+    let localX = vx;
+    let localY = vy;
+    for (const frameEl of resolved.frameElements) {
+      const frameRoot = frameEl.getRootNode();
+      const frameRect = frameEl.getBoundingClientRect();
+      const contentLeft = frameRect.left + (frameEl.clientLeft || 0);
+      const contentTop = frameRect.top + (frameEl.clientTop || 0);
+      const contentWidth = frameEl.clientWidth > 0 ? frameEl.clientWidth : Math.max(0, frameRect.width - (frameEl.clientLeft || 0));
+      const contentHeight = frameEl.clientHeight > 0 ? frameEl.clientHeight : Math.max(0, frameRect.height - (frameEl.clientTop || 0));
+      if (
+        localX < contentLeft ||
+        localX >= contentLeft + contentWidth ||
+        localY < contentTop ||
+        localY >= contentTop + contentHeight
+      ) {
+        return { ok: false, blocker: "outside-iframe" };
+      }
+      const frameHit = topHitAt(frameRoot, localX, localY);
+      if (!frameHit || !holds(frameEl, frameHit)) {
+        return { ok: false, blocker: formatHit(frameHit) };
+      }
+      localX -= contentLeft;
+      localY -= contentTop;
+    }
+    const hit = topHitAt(targetRoot, localX, localY);
+    if (hit && (holds(target, hit) || labels.includes(hit.closest?.(controls)))) {
+      return { ok: true };
+    }
+    return { ok: false, blocker: formatHit(hit) };
+  };
+  let firstBlocker = "nothing";
+  for (let idx = 0; idx < (points || []).length; idx += 1) {
+    const verdict = testPoint(points[idx]);
+    if (verdict.ok) return idx;
+    if (idx === 0) firstBlocker = verdict.blocker;
+  }
+  return firstBlocker;
+}"#
+);
+
+/// Static isolated-world JS helper checking whether a resolved DOM node handle is still connected
+/// to its document.
+pub(crate) const ISOLATED_NODE_IS_CONNECTED_FN: &str =
+    "function () { return Boolean(this && this.isConnected); }";
 
 /// Static isolated-world JS helper resolving a [`BrowserSelector`] to the live DOM Element handle
 /// (returned as remote object, not by value) for `DOM.setFileInputFiles`, `select_option`, `set_checked`.
@@ -553,7 +666,8 @@ pub(crate) const ISOLATED_SELECT_OPTION_FN: &str = r#"function (criteria) {
   return { ok: true, selected: matched };
 }"#;
 
-/// Static isolated-world JS helper setting a checkbox/radio/switch checked state.
+/// Static isolated-world JS helper setting a checkbox/radio/switch checked state without
+/// double-toggling ARIA click handlers and reporting the live post-action DOM state.
 pub(crate) const ISOLATED_SET_CHECKED_FN: &str = r#"function (desiredChecked) {
   const desired = Boolean(desiredChecked);
   const tag = (this?.localName || "").toLowerCase();
@@ -565,16 +679,31 @@ pub(crate) const ISOLATED_SET_CHECKED_FN: &str = r#"function (desiredChecked) {
       this.dispatchEvent(new Event("input", { bubbles: true }));
       this.dispatchEvent(new Event("change", { bubbles: true }));
     }
-    return { ok: true, checked: Boolean(this.checked), changed: previous !== desired };
+    const actual = Boolean(this.checked);
+    return { ok: true, checked: actual, changed: previous !== actual };
   }
   const role = (this?.getAttribute?.("role") || "").toLowerCase();
   if (role === "checkbox" || role === "switch" || role === "radio") {
     const previous = this.getAttribute("aria-checked") === "true";
     if (previous !== desired) {
-      this.setAttribute("aria-checked", desired ? "true" : "false");
       if (typeof this.click === "function") this.click();
+      const afterClick = this.getAttribute("aria-checked") === "true";
+      if (afterClick !== desired) {
+        this.setAttribute("aria-checked", desired ? "true" : "false");
+        this.dispatchEvent(new Event("input", { bubbles: true }));
+        this.dispatchEvent(new Event("change", { bubbles: true }));
+      }
     }
-    return { ok: true, checked: desired, changed: previous !== desired };
+    const actual = this.getAttribute("aria-checked") === "true";
+    if (actual !== desired) {
+      return {
+        ok: false,
+        checked: actual,
+        changed: previous !== actual,
+        error: "ARIA control did not transition to requested checked state",
+      };
+    }
+    return { ok: true, checked: actual, changed: previous !== actual };
   }
   return { ok: false, error: "target element is not a checkbox, radio, or switch" };
 }"#;
@@ -716,6 +845,7 @@ mod tests {
         // Shared engine parity between locate, find-node-handle, and contains-text (`CS-85`).
         for script in [
             ISOLATED_LOCATE_ELEMENT_FN,
+            ISOLATED_SELECTOR_HIT_TEST_FN,
             ISOLATED_FIND_NODE_HANDLE_FN,
             ISOLATED_CONTAINS_TEXT_FN,
         ] {
@@ -727,7 +857,8 @@ mod tests {
             assert!(script.contains("resolveSelector"));
         }
 
-        // In ISOLATED_LOCATE_ELEMENT_FN, iframe `frameRect` MUST be measured AFTER `scrollIntoView`.
+        // In ISOLATED_LOCATE_ELEMENT_FN, iframe `frameRect` MUST be measured AFTER `scrollIntoView`
+        // and clip child coordinates to ancestor iframe content viewports.
         let scroll_idx = ISOLATED_LOCATE_ELEMENT_FN
             .find("el.scrollIntoView")
             .expect("scrollIntoView present");
@@ -737,6 +868,29 @@ mod tests {
         assert!(
             frame_rect_idx > scroll_idx,
             "iframe frameRect must be measured after scrollIntoView"
+        );
+        assert!(ISOLATED_LOCATE_ELEMENT_FN.contains("clipLeft = Math.max(clipLeft, contentLeft)"));
+        assert!(
+            ISOLATED_LOCATE_ELEMENT_FN
+                .contains("clipRight = Math.min(clipRight, contentLeft + contentWidth)")
+        );
+        assert!(ISOLATED_SELECTOR_HIT_TEST_FN.contains("elementsFromPoint"));
+        assert!(ISOLATED_SELECTOR_HIT_TEST_FN.contains("outside-iframe"));
+
+        // ARIA set_checked clicks BEFORE falling back to setAttribute and reads live aria-checked.
+        let click_idx = ISOLATED_SET_CHECKED_FN
+            .find("this.click()")
+            .expect("click present");
+        let set_attr_idx = ISOLATED_SET_CHECKED_FN
+            .find("this.setAttribute(\"aria-checked\"")
+            .expect("fallback setAttribute present");
+        assert!(
+            click_idx < set_attr_idx,
+            "ARIA switch must invoke click() before fallback setAttribute to avoid double-toggle"
+        );
+        assert!(
+            ISOLATED_SET_CHECKED_FN
+                .contains("const actual = this.getAttribute(\"aria-checked\") === \"true\"")
         );
     }
 }

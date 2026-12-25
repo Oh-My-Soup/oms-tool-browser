@@ -20,20 +20,148 @@ pub const MAX_HAR_ENTRIES: usize = 1_000;
 const SENSITIVE_HEADER_NAMES: &[&str] = &[
     "authorization",
     "proxy-authorization",
+    "www-authenticate",
+    "proxy-authenticate",
+    "authentication-info",
+    "proxy-authentication-info",
     "cookie",
     "set-cookie",
+    "cookie2",
+    "set-cookie2",
+    "api-key",
+    "apikey",
     "x-api-key",
+    "x-apikey",
+    "x-goog-api-key",
     "x-auth-token",
     "x-csrf-token",
     "x-xsrf-token",
+    "x-session-id",
+    "session-id",
+    "x-access-key",
+    "x-secret-key",
+    "x-signature",
+    "x-hub-signature",
+    "x-hub-signature-256",
+];
+
+const SENSITIVE_HEADER_FRAGMENTS: &[&str] = &[
+    "secret",
+    "token",
+    "api-key",
+    "apikey",
+    "api_key",
+    "session",
+    "password",
+    "passwd",
+    "credential",
+    "cookie",
+    "auth",
+    "csrf",
+    "xsrf",
+    "private-key",
+    "private_key",
+    "access-key",
+    "access_key",
+    "subscription-key",
+];
+
+const SENSITIVE_QUERY_EXACT: &[&str] = &[
+    "key",
+    "sig",
+    "signature",
+    "jwt",
+    "sid",
+    "pwd",
+    "pass",
+    "auth",
+    "oauth",
+    "code",
+    "sas",
+];
+
+const SENSITIVE_QUERY_FRAGMENTS: &[&str] = &[
+    "token",
+    "secret",
+    "api_key",
+    "api-key",
+    "apikey",
+    "access_key",
+    "access-key",
+    "private_key",
+    "private-key",
+    "password",
+    "passwd",
+    "credential",
+    "session",
+    "auth",
+    "signature",
+    "csrf",
+    "xsrf",
+    "jwt",
+    "bearer",
 ];
 
 /// Check whether an HTTP header name carries credentials or session secrets (`CS-56`).
 pub fn is_sensitive_header_name(name: &str) -> bool {
     let lower = name.trim().to_ascii_lowercase();
     SENSITIVE_HEADER_NAMES.contains(&lower.as_str())
-        || lower.contains("secret")
-        || lower.contains("token")
+        || SENSITIVE_HEADER_FRAGMENTS
+            .iter()
+            .any(|frag| lower.contains(frag))
+}
+
+/// Check whether a URL query parameter name carries credentials or session secrets (`CS-56`).
+pub fn is_sensitive_query_param(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    SENSITIVE_QUERY_EXACT.contains(&lower.as_str())
+        || SENSITIVE_QUERY_FRAGMENTS
+            .iter()
+            .any(|frag| lower.contains(frag))
+}
+
+/// Redact sensitive query parameter values (and any password userinfo) in a URL string (`CS-56`).
+pub fn redact_sensitive_url(raw_url: &str) -> String {
+    let Ok(mut parsed) = url::Url::parse(raw_url) else {
+        return raw_url.to_owned();
+    };
+    let mut changed = false;
+    if parsed.password().is_some() && parsed.set_password(Some(REDACTED_VALUE)).is_ok() {
+        changed = true;
+    }
+    if parsed.query().is_some() {
+        let mut any_query_sensitive = false;
+        let pairs: Vec<(String, String, bool)> = parsed
+            .query_pairs()
+            .map(|(key, val)| {
+                let sensitive = is_sensitive_query_param(&key);
+                if sensitive {
+                    any_query_sensitive = true;
+                }
+                (key.into_owned(), val.into_owned(), sensitive)
+            })
+            .collect();
+        if any_query_sensitive {
+            changed = true;
+            let mut encoded_parts = Vec::with_capacity(pairs.len());
+            for (key, val, sensitive) in pairs {
+                let enc_key: String =
+                    url::form_urlencoded::byte_serialize(key.as_bytes()).collect();
+                let enc_val: String = if sensitive {
+                    REDACTED_VALUE.to_owned()
+                } else {
+                    url::form_urlencoded::byte_serialize(val.as_bytes()).collect()
+                };
+                encoded_parts.push(format!("{enc_key}={enc_val}"));
+            }
+            parsed.set_query(Some(&encoded_parts.join("&")));
+        }
+    }
+    if changed {
+        parsed.into()
+    } else {
+        raw_url.to_owned()
+    }
 }
 
 /// Return a copy of `headers` with all sensitive header values replaced by [`REDACTED_VALUE`].
@@ -81,9 +209,11 @@ pub struct NetworkEntry {
 }
 
 impl NetworkEntry {
-    /// Return a detached copy with all credential/cookie headers redacted (`CS-56`).
+    /// Return a detached copy with all credential/cookie headers and secret URL parameters
+    /// redacted (`CS-56`).
     pub fn redacted(&self) -> Self {
         Self {
+            url: redact_sensitive_url(&self.url),
             request_headers: redact_sensitive_headers(&self.request_headers),
             response_headers: redact_sensitive_headers(&self.response_headers),
             ..self.clone()
@@ -155,11 +285,11 @@ impl NetworkRingBuffer {
         let Some(request_id) = params.get("requestId").and_then(Value::as_str) else {
             return;
         };
-        let url = params
+        let raw_url = params
             .pointer("/request/url")
             .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
+            .unwrap_or_default();
+        let url = redact_sensitive_url(raw_url);
         let method = params
             .pointer("/request/method")
             .and_then(Value::as_str)
@@ -364,7 +494,14 @@ impl NetworkRingBuffer {
                 let query_string: Vec<Value> = url::Url::parse(&safe.url).map_or_default(|parsed| {
                     parsed
                         .query_pairs()
-                        .map(|(key, val)| json!({ "name": key, "value": val }))
+                        .map(|(key, val)| {
+                            let safe_val = if is_sensitive_query_param(&key) {
+                                REDACTED_VALUE.to_owned()
+                            } else {
+                                val.into_owned()
+                            };
+                            json!({ "name": key, "value": safe_val })
+                        })
                         .collect()
                 });
                 let time_ms = safe.duration_ms.unwrap_or(0.0);
@@ -408,6 +545,7 @@ impl NetworkRingBuffer {
             })
             .collect();
 
+        let safe_page_url = redact_sensitive_url(page_url);
         json!({
             "log": {
                 "version": "1.2",
@@ -418,7 +556,7 @@ impl NetworkRingBuffer {
                 "pages": [{
                     "startedDateTime": format_unix_ms_iso8601(now_unix_ms()),
                     "id": "page_1",
-                    "title": page_url,
+                    "title": safe_page_url,
                     "pageTimings": {},
                 }],
                 "entries": har_entries,
@@ -555,6 +693,116 @@ mod tests {
         assert_eq!(
             har["log"]["entries"][0]["request"]["queryString"][0]["name"],
             "page"
+        );
+    }
+
+    #[test]
+    fn sensitive_headers_and_secret_query_params_are_redacted_in_ring_and_har() {
+        for sensitive in [
+            "api-key",
+            "apikey",
+            "X-Goog-Api-Key",
+            "X-Session-Id",
+            "WWW-Authenticate",
+            "Proxy-Authenticate",
+            "Authorization",
+            "X-Api-Key",
+        ] {
+            assert!(
+                is_sensitive_header_name(sensitive),
+                "expected `{sensitive}` to be redacted"
+            );
+        }
+        for safe in ["Accept", "Content-Type", "X-Request-Id", "Cache-Control"] {
+            assert!(
+                !is_sensitive_header_name(safe),
+                "expected `{safe}` not to be redacted"
+            );
+        }
+
+        let mut ring = NetworkRingBuffer::new(10);
+        ring.record_request_will_be_sent(&json!({
+            "requestId": "req-secret",
+            "timestamp": 200.0,
+            "type": "Fetch",
+            "request": {
+                "url": "https://api.example.com/v1/data?page=3&api_key=sk-live-secret&access_token=tok-xyz&sig=hmac-val",
+                "method": "GET",
+                "headers": {
+                    "api-key": "hdr-api-key-val",
+                    "apikey": "hdr-apikey-val",
+                    "X-Goog-Api-Key": "hdr-goog-val",
+                    "X-Session-Id": "hdr-sess-val",
+                    "Accept": "application/json"
+                }
+            }
+        }));
+        ring.record_response_received(&json!({
+            "requestId": "req-secret",
+            "response": {
+                "status": 401,
+                "statusText": "Unauthorized",
+                "mimeType": "application/json",
+                "headers": {
+                    "WWW-Authenticate": "Bearer realm=\"secret-realm\"",
+                    "Proxy-Authenticate": "Basic realm=\"proxy-secret\""
+                }
+            }
+        }));
+
+        let snap = ring.query(&NetworkQuery::default());
+        let snap_json = serde_json::to_string(&snap).expect("serialize");
+        for leaked in [
+            "sk-live-secret",
+            "tok-xyz",
+            "hmac-val",
+            "hdr-api-key-val",
+            "hdr-apikey-val",
+            "hdr-goog-val",
+            "hdr-sess-val",
+            "secret-realm",
+            "proxy-secret",
+        ] {
+            assert!(
+                !snap_json.contains(leaked),
+                "network snapshot leaked `{leaked}`"
+            );
+        }
+        assert!(snap.entries[0].url.contains("page=3"));
+
+        let har = ring.export_har("https://portal.example.com/cb?code=oauth-secret-code", None);
+        let har_json = har.to_string();
+        for leaked in [
+            "sk-live-secret",
+            "tok-xyz",
+            "hmac-val",
+            "oauth-secret-code",
+            "hdr-api-key-val",
+            "hdr-goog-val",
+            "hdr-sess-val",
+            "secret-realm",
+            "proxy-secret",
+        ] {
+            assert!(!har_json.contains(leaked), "HAR leaked `{leaked}`");
+        }
+        let qs = har["log"]["entries"][0]["request"]["queryString"]
+            .as_array()
+            .expect("queryString");
+        assert!(
+            qs.iter()
+                .any(|param| param["name"] == "page" && param["value"] == "3")
+        );
+        assert!(
+            qs.iter()
+                .any(|param| param["name"] == "api_key" && param["value"] == REDACTED_VALUE)
+        );
+        assert!(
+            qs.iter()
+                .any(|param| param["name"] == "access_token" && param["value"] == REDACTED_VALUE)
+        );
+        assert!(
+            qs.iter()
+                .any(|param| param["name"] == "sig" && param["value"] == REDACTED_VALUE)
         );
     }
 }

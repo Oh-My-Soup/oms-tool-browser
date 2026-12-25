@@ -21,9 +21,10 @@
 //!   [`oms_platform_fs_safe::ConfinedRoot::read_file_bounded`].
 
 mod discovery;
+mod startup;
 
 use std::{
-    env, fmt, fs,
+    env, fmt, fs, io,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
@@ -32,12 +33,8 @@ use std::{
 use oms_confinement::{
     CHILD_LOCALE, ProcessTree, StdioConfig, StdioMode, default_search_path, spawn_clean_env,
 };
-use oms_platform_fs_safe::ConfinedRoot;
 use serde::{Deserialize, Serialize};
-use tokio::{
-    io::AsyncReadExt,
-    time::{Instant, sleep, timeout},
-};
+use tokio::time::{sleep, timeout};
 use url::Url;
 
 pub use self::discovery::{
@@ -45,6 +42,7 @@ pub use self::discovery::{
     DiscoverySource, classify_browser_executable, discover_browser_candidates,
     discover_browser_executable, discover_browser_executable_with, is_executable_file,
 };
+use self::startup::await_devtools_ws_url;
 use crate::{
     browser::{BrowserMode, BrowserViewport},
     error::BrowserError,
@@ -61,10 +59,13 @@ pub const MAX_LAUNCH_STARTUP_TIMEOUT_MS: u64 = 60_000;
 pub const MAX_STARTUP_STDERR_BYTES: usize = 256 * 1024;
 
 /// Maximum bytes buffered for any single stderr line during startup (`CS-37`).
-const MAX_STARTUP_STDERR_LINE_BYTES: usize = 16 * 1024;
+pub(super) const MAX_STARTUP_STDERR_LINE_BYTES: usize = 16 * 1024;
 
 /// Maximum bytes read from `DevToolsActivePort` (`CS-37`).
-const MAX_ACTIVE_PORT_FILE_BYTES: usize = 4 * 1024;
+pub(super) const MAX_ACTIVE_PORT_FILE_BYTES: usize = 4 * 1024;
+
+/// Bounded spawn retries when Linux temporarily returns `ETXTBSY` during concurrent fork+write.
+const MAX_BUSY_SPAWN_ATTEMPTS: u8 = 5;
 
 /// Maximum extra launch arguments accepted from configuration (`CS-37`).
 pub const MAX_EXTRA_LAUNCH_ARGS: usize = 64;
@@ -182,29 +183,35 @@ impl ManagedBrowserLaunchConfig {
 }
 
 /// Validate that a Chromium launch argument does not attempt to escape loopback CDP binding or
-/// isolated profile confinement (`CS-34`).
+/// isolated profile confinement (`CS-34`), blocking `--`, `-`, and Windows `/` switch prefixes
+/// accepted by Chromium's `base::CommandLine`.
 fn validate_extra_launch_arg(arg: &str) -> Result<(), BrowserError> {
     let trimmed = arg.trim();
-    if trimmed.is_empty() || trimmed.bytes().any(|byte| byte == 0) {
+    if trimmed.is_empty() || trimmed.bytes().any(|byte| byte < 0x20 || byte == 0x7F) {
         return Err(BrowserError::InvalidArgument(
-            "managed browser launch arguments must be non-empty and NUL-free".to_owned(),
+            "managed browser launch arguments must be non-empty and free of control characters"
+                .to_owned(),
         ));
     }
     let lower = trimmed.to_ascii_lowercase();
-    let forbidden_prefixes = [
-        "--remote-debugging-address",
-        "--remote-debugging-port",
-        "--remote-debugging-pipe",
-        "--remote-allow-origins",
-        "--user-data-dir",
-    ];
-    if forbidden_prefixes
-        .iter()
-        .any(|prefix| lower == *prefix || lower.starts_with(&format!("{prefix}=")))
-    {
-        return Err(BrowserError::InvalidArgument(format!(
-            "extra browser launch arg `{trimmed}` cannot override loopback debugging or isolated profile settings"
-        )));
+    let switch_body = lower
+        .strip_prefix("--")
+        .or_else(|| lower.strip_prefix('-'))
+        .or_else(|| lower.strip_prefix('/'));
+    if let Some(body) = switch_body {
+        let switch_name = body.split(['=', ':']).next().unwrap_or_default();
+        let forbidden_switches = [
+            "remote-debugging-address",
+            "remote-debugging-port",
+            "remote-debugging-pipe",
+            "remote-allow-origins",
+            "user-data-dir",
+        ];
+        if forbidden_switches.contains(&switch_name) {
+            return Err(BrowserError::InvalidArgument(format!(
+                "extra browser launch arg `{trimmed}` cannot override loopback debugging or isolated profile settings"
+            )));
+        }
     }
     Ok(())
 }
@@ -370,7 +377,7 @@ fn create_isolated_user_data_dir(base_root: Option<&Path>) -> Result<PathBuf, Br
                 }
                 return Ok(dir);
             }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
             Err(err) => {
                 return Err(BrowserError::CdpTransport(format!(
                     "failed creating isolated browser user-data-dir `{}`: {err}",
@@ -453,26 +460,17 @@ impl ManagedBrowserLauncher {
         };
 
         let browser_env = build_clean_browser_env();
-        let mut child = match spawn_clean_env(
-            &executable_path,
-            &launch_args,
-            None,
-            &browser_env,
-            StdioConfig::Custom {
-                stdin: StdioMode::Null,
-                stdout: StdioMode::Null,
-                stderr: StdioMode::Piped,
-            },
-        ) {
-            Ok(tree) => tree,
-            Err(error) => {
-                cleanup_isolated_user_data_dir(&user_data_dir);
-                return Err(BrowserError::CdpTransport(format!(
-                    "failed spawning managed browser `{}`: {error}",
-                    executable_path.display()
-                )));
-            }
-        };
+        let mut child =
+            match spawn_managed_child(&executable_path, &launch_args, &browser_env).await {
+                Ok(tree) => tree,
+                Err(error) => {
+                    cleanup_isolated_user_data_dir(&user_data_dir);
+                    return Err(BrowserError::CdpTransport(format!(
+                        "failed spawning managed browser `{}`: {error}",
+                        executable_path.display()
+                    )));
+                }
+            };
 
         let startup_timeout = Duration::from_millis(
             config
@@ -557,142 +555,34 @@ impl Drop for ManagedBrowserLauncher {
     }
 }
 
-/// Bounded, cancellation-safe line accumulator for browser startup stderr (`CS-37`).
-#[derive(Default)]
-struct StartupStderrScanner {
-    pending_line: Vec<u8>,
-    pending_line_overflowed: bool,
-    stderr_tail: String,
-}
-
-impl StartupStderrScanner {
-    fn ingest_chunk(&mut self, bytes: &[u8]) -> Option<String> {
-        for &byte in bytes {
-            if byte == b'\n' {
-                if let Some(ws_url) = self.flush_pending_line() {
-                    return Some(ws_url);
-                }
-            } else if !self.pending_line_overflowed {
-                if self.pending_line.len() < MAX_STARTUP_STDERR_LINE_BYTES {
-                    self.pending_line.push(byte);
-                } else {
-                    self.pending_line_overflowed = true;
-                }
-            }
-        }
-        None
-    }
-
-    fn flush_pending_line(&mut self) -> Option<String> {
-        if self.pending_line.is_empty() {
-            self.pending_line_overflowed = false;
-            return None;
-        }
-        let line = String::from_utf8_lossy(&self.pending_line).into_owned();
-        self.pending_line.clear();
-        self.pending_line_overflowed = false;
-
-        if self.stderr_tail.len() < MAX_STARTUP_STDERR_BYTES {
-            let budget = MAX_STARTUP_STDERR_BYTES.saturating_sub(self.stderr_tail.len());
-            let kept = line.floor_char_boundary(budget);
-            self.stderr_tail
-                .push_str(line.get(..kept).unwrap_or_default());
-            if self.stderr_tail.len() < MAX_STARTUP_STDERR_BYTES {
-                self.stderr_tail.push('\n');
-            }
-        }
-        parse_devtools_listening_ws_url(&line)
-    }
-
-    fn tail(&self) -> &str {
-        self.stderr_tail.trim()
-    }
-}
-
-fn ensure_child_alive(child: &mut ProcessTree, stderr_tail: &str) -> Result<(), BrowserError> {
-    match child.try_wait() {
-        Ok(None) => Ok(()),
-        Ok(Some(status)) => Err(BrowserError::CdpTransport(if stderr_tail.is_empty() {
-            format!("managed browser exited before publishing CDP endpoint (status={status})")
-        } else {
-            format!(
-                "managed browser exited before publishing CDP endpoint (status={status}): {stderr_tail}"
-            )
-        })),
-        Err(error) => Err(BrowserError::CdpTransport(format!(
-            "failed polling managed browser process status: {error}"
-        ))),
-    }
-}
-
-fn read_devtools_active_port(profile_root: Option<&ConfinedRoot>) -> Option<String> {
-    let bounded = profile_root?
-        .read_file_bounded("DevToolsActivePort", MAX_ACTIVE_PORT_FILE_BYTES)
-        .ok()?;
-    if bounded.truncated {
-        return None;
-    }
-    let content = std::str::from_utf8(&bounded.bytes).ok()?;
-    parse_devtools_active_port(content)
-}
-
-async fn await_devtools_ws_url(
-    child: &mut ProcessTree,
-    user_data_dir: &Path,
-    startup_timeout: Duration,
-) -> Result<String, BrowserError> {
-    let deadline = Instant::now() + startup_timeout;
-    let confined_profile = ConfinedRoot::open(user_data_dir).ok();
-    let mut stderr = child.take_stderr();
-    let mut scanner = StartupStderrScanner::default();
-    let mut chunk = [0u8; 4096];
-
+async fn spawn_managed_child(
+    executable_path: &Path,
+    launch_args: &[String],
+    browser_env: &[(String, String)],
+) -> io::Result<ProcessTree> {
+    let mut attempt = 0u8;
     loop {
-        ensure_child_alive(child, scanner.tail())?;
-
-        if let Some(ws_url) = read_devtools_active_port(confined_profile.as_ref()) {
-            ensure_child_alive(child, scanner.tail())?;
-            return Ok(ws_url);
-        }
-
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(BrowserError::Timeout {
-                operation: "managed browser startup (DevTools WebSocket)".to_owned(),
-                timeout_ms: u64::try_from(startup_timeout.as_millis()).unwrap_or(u64::MAX),
-            });
-        }
-
-        if let Some(pipe) = stderr.as_mut() {
-            let poll_slice = remaining.min(Duration::from_millis(50));
-            // `AsyncReadExt::read` is cancellation-safe; partial lines are preserved in `scanner`.
-            match timeout(poll_slice, pipe.read(&mut chunk)).await {
-                Ok(Ok(0)) => {
-                    let candidate = scanner.flush_pending_line();
-                    stderr = None;
-                    if let Some(ws_url) = candidate {
-                        ensure_child_alive(child, scanner.tail())?;
-                        return Ok(ws_url);
-                    }
-                }
-                Ok(Err(_)) => {
-                    stderr = None;
-                }
-                Ok(Ok(bytes_read)) => {
-                    if let Some(ws_url) =
-                        scanner.ingest_chunk(chunk.get(..bytes_read).unwrap_or_default())
-                    {
-                        ensure_child_alive(child, scanner.tail())?;
-                        return Ok(ws_url);
-                    }
-                }
-                Err(_) => {}
+        match spawn_clean_env(
+            executable_path,
+            launch_args,
+            None,
+            browser_env,
+            StdioConfig::Custom {
+                stdin: StdioMode::Null,
+                stdout: StdioMode::Null,
+                stderr: StdioMode::Piped,
+            },
+        ) {
+            Ok(tree) => return Ok(tree),
+            Err(err)
+                if err.kind() == io::ErrorKind::ExecutableFileBusy
+                    && attempt < MAX_BUSY_SPAWN_ATTEMPTS =>
+            {
+                attempt = attempt.saturating_add(1);
+                sleep(Duration::from_millis(15)).await;
             }
-        } else {
-            sleep(remaining.min(Duration::from_millis(25))).await;
+            Err(err) => return Err(err),
         }
-
-        ensure_child_alive(child, scanner.tail())?;
     }
 }
 
@@ -718,9 +608,19 @@ mod tests {
 
         for dangerous in [
             "--remote-debugging-address=0.0.0.0",
+            "-remote-debugging-address=0.0.0.0",
+            "/remote-debugging-address=0.0.0.0",
             "--remote-debugging-port=9222",
+            "-remote-debugging-port=9222",
+            "/remote-debugging-port=9222",
+            "-remote-debugging-pipe",
+            "/remote-debugging-pipe",
             "--user-data-dir=/home/victim/.config/google-chrome",
+            "-user-data-dir=/tmp/hijack",
+            "/USER-DATA-DIR=C:\\hijack",
             "--remote-allow-origins=*",
+            "-remote-allow-origins=*",
+            "/remote-allow-origins=*",
         ] {
             let bad_cfg =
                 ManagedBrowserLaunchConfig::default().with_extra_args(vec![dangerous.to_owned()]);
@@ -764,29 +664,6 @@ mod tests {
         assert!(validate_loopback_ws_url("ws://user:pass@127.0.0.1:9222/x").is_err());
     }
 
-    #[test]
-    fn startup_stderr_scanner_preserves_split_lines_and_bounds_oversized_lines() {
-        let mut scanner = StartupStderrScanner::default();
-
-        // Line split across multiple chunks without losing bytes.
-        assert_eq!(scanner.ingest_chunk(b"DevTools listen"), None);
-        assert_eq!(
-            scanner.ingest_chunk(b"ing on ws://127.0.0.1:41234/devtools/browser/split-ok\n"),
-            Some("ws://127.0.0.1:41234/devtools/browser/split-ok".to_owned())
-        );
-
-        // Oversized line without newline stays bounded and does not corrupt the next banner line.
-        let huge = vec![b'A'; MAX_STARTUP_STDERR_LINE_BYTES * 3];
-        assert_eq!(scanner.ingest_chunk(&huge), None);
-        assert_eq!(scanner.pending_line.len(), MAX_STARTUP_STDERR_LINE_BYTES);
-        assert_eq!(
-            scanner.ingest_chunk(
-                b"\nDevTools listening on ws://127.0.0.1:45555/devtools/browser/after-huge\n"
-            ),
-            Some("ws://127.0.0.1:45555/devtools/browser/after-huge".to_owned())
-        );
-    }
-
     #[cfg(unix)]
     #[tokio::test]
     async fn launcher_reassembles_split_stderr_banner_and_rejects_exited_child_with_active_port() {
@@ -801,15 +678,22 @@ mod tests {
         ));
         fs::create_dir_all(&root).expect("create temp root");
 
-        // 1. Split stderr banner across a >50ms pause must still be reassembled cleanly.
+        // Split stderr banner across a >50ms pause pointing to a live loopback socket succeeds.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let live_port = listener.local_addr().expect("local_addr").port();
+        let expected_ws = format!("ws://127.0.0.1:{live_port}/devtools/browser/split-live");
         let split_script = root.join("split-chrome.sh");
         fs::write(
             &split_script,
-            "#!/bin/sh\n\
-             printf 'DevTools listening on ' >&2\n\
-             sleep 0.12\n\
-             printf 'ws://127.0.0.1:43210/devtools/browser/split-live\\n' >&2\n\
-             exec tail -f /dev/null\n",
+            format!(
+                "#!/bin/sh\n\
+                 printf 'DevTools listening on ' >&2\n\
+                 sleep 0.12\n\
+                 printf '{expected_ws}\\n' >&2\n\
+                 exec tail -f /dev/null\n"
+            ),
         )
         .expect("write split script");
         fs::set_permissions(&split_script, fs::Permissions::from_mode(0o755)).expect("chmod");
@@ -822,40 +706,105 @@ mod tests {
         )
         .await
         .expect("split stderr banner across >50ms boundary must succeed");
-        assert_eq!(
-            launched.ws_url(),
-            "ws://127.0.0.1:43210/devtools/browser/split-live"
-        );
+        assert_eq!(launched.ws_url(), expected_ws);
         assert!(launched.is_running());
         launched.shutdown().await.expect("shutdown");
 
-        // 2. Child that writes DevToolsActivePort and immediately exits must fail closed!
+        // Child that writes DevToolsActivePort and immediately exits must fail closed reliably.
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind dead port");
+        let dead_port = dead_listener.local_addr().expect("dead addr").port();
+        drop(dead_listener);
+
         let exiting_script = root.join("exiting-chrome.sh");
         fs::write(
             &exiting_script,
-            "#!/bin/sh\n\
-             for arg in \"$@\"; do\n\
-               case \"$arg\" in\n\
-                 --user-data-dir=*) dir=\"${arg#--user-data-dir=}\" ;;\n\
-               esac\n\
-             done\n\
-             sleep 0.08\n\
-             printf '43211\\n/devtools/browser/dead\\n' > \"$dir/DevToolsActivePort\"\n\
-             exit 1\n",
+            format!(
+                "#!/bin/sh\n\
+                 for arg in \"$@\"; do\n\
+                   case \"$arg\" in\n\
+                     --user-data-dir=*) dir=\"${{arg#--user-data-dir=}}\" ;;\n\
+                   esac\n\
+                 done\n\
+                 sleep 0.08\n\
+                 printf '{dead_port}\\n/devtools/browser/dead\\n' > \"$dir/DevToolsActivePort\"\n\
+                 exit 1\n"
+            ),
         )
         .expect("write exiting script");
         fs::set_permissions(&exiting_script, fs::Permissions::from_mode(0o755)).expect("chmod");
 
-        let err = ManagedBrowserLauncher::launch(
+        for _ in 0..5u8 {
+            let err = ManagedBrowserLauncher::launch(
+                ManagedBrowserLaunchConfig::default()
+                    .with_executable_path(&exiting_script)
+                    .with_user_data_dir_root(&root)
+                    .with_startup_timeout_ms(5_000),
+            )
+            .await
+            .expect_err("exited child with DevToolsActivePort must fail closed");
+            assert!(matches!(err, BrowserError::CdpTransport(_)), "got {err:?}");
+        }
+
+        // Live child advertising an unbound port must never return readiness (times out cleanly).
+        let unbound_script = root.join("unbound-chrome.sh");
+        fs::write(
+            &unbound_script,
+            format!(
+                "#!/bin/sh\n\
+                 printf 'DevTools listening on ws://127.0.0.1:{dead_port}/devtools/browser/unbound\\n' >&2\n\
+                 exec tail -f /dev/null\n"
+            ),
+        )
+        .expect("write unbound script");
+        fs::set_permissions(&unbound_script, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let timeout_err = ManagedBrowserLauncher::launch(
             ManagedBrowserLaunchConfig::default()
-                .with_executable_path(&exiting_script)
+                .with_executable_path(&unbound_script)
+                .with_user_data_dir_root(&root)
+                .with_startup_timeout_ms(250),
+        )
+        .await
+        .expect_err("unbound loopback port must not report ready");
+        assert!(
+            matches!(timeout_err, BrowserError::Timeout { .. }),
+            "got {timeout_err:?}"
+        );
+
+        // Live child publishing a listening loopback port via DevToolsActivePort succeeds cleanly.
+        let active_port_script = root.join("active-port-live.sh");
+        fs::write(
+            &active_port_script,
+            format!(
+                "#!/bin/sh\n\
+                 for arg in \"$@\"; do\n\
+                   case \"$arg\" in\n\
+                     --user-data-dir=*) dir=\"${{arg#--user-data-dir=}}\" ;;\n\
+                   esac\n\
+                 done\n\
+                 printf '{live_port}\\n/devtools/browser/live-active-port\\n' > \"$dir/DevToolsActivePort\"\n\
+                 exec tail -f /dev/null\n"
+            ),
+        )
+        .expect("write live active port script");
+        fs::set_permissions(&active_port_script, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let mut live_active = ManagedBrowserLauncher::launch(
+            ManagedBrowserLaunchConfig::default()
+                .with_executable_path(&active_port_script)
                 .with_user_data_dir_root(&root)
                 .with_startup_timeout_ms(5_000),
         )
         .await
-        .expect_err("exited child with DevToolsActivePort must fail closed");
-        assert!(matches!(err, BrowserError::CdpTransport(_)), "got {err:?}");
+        .expect("live child with listening DevToolsActivePort must succeed");
+        assert_eq!(
+            live_active.ws_url(),
+            format!("ws://127.0.0.1:{live_port}/devtools/browser/live-active-port")
+        );
+        assert!(live_active.is_running());
+        live_active.shutdown().await.expect("shutdown");
 
+        drop(listener);
         drop(fs::remove_dir_all(&root));
     }
 }

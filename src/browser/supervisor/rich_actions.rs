@@ -58,6 +58,8 @@ pub(super) struct LocatedElement {
     #[serde(default)]
     pub(super) height: f64,
     #[serde(default)]
+    pub(super) rects: Vec<AriaElementBox>,
+    #[serde(default)]
     pub(super) reason: Option<String>,
 }
 
@@ -144,13 +146,36 @@ impl BrowserSupervisor {
                     width: located.width,
                     height: located.height,
                 };
-                let (x, y) = elem_box
-                    .click_point(viewport.width, viewport.height)
-                    .ok_or_else(|| {
-                        BrowserError::InvalidArgument(format!(
-                            "selector `{raw_selector}` is not visible inside viewport"
-                        ))
-                    })?;
+                let mut points: Vec<(f64, f64)> = located
+                    .rects
+                    .iter()
+                    .filter_map(|piece| piece.click_point(viewport.width, viewport.height))
+                    .collect();
+                if points.is_empty() {
+                    if let Some(center) = elem_box.click_point(viewport.width, viewport.height) {
+                        points.push(center);
+                    }
+                }
+                let Some(&first) = points.first() else {
+                    return Err(BrowserError::InvalidArgument(format!(
+                        "selector `{raw_selector}` is not visible inside viewport"
+                    )));
+                };
+                let reached = access
+                    .client
+                    .dom_first_reached_selector_point(access.session_id.as_deref(), &other, &points)
+                    .await?;
+                self.check_page_origin(tab_name, granted_caps, access)
+                    .await?;
+                let (x, y) = match reached {
+                    Ok(point) => point,
+                    Err(tag) => {
+                        let (first_x, first_y) = first;
+                        return Err(BrowserError::InvalidArgument(format!(
+                            "selector `{raw_selector}` was not clicked: it is covered or cut off at ({first_x}, {first_y}), where the page shows `{tag}`"
+                        )));
+                    }
+                };
                 Ok((raw_selector.trim().to_owned(), x, y))
             }
         }
@@ -192,6 +217,8 @@ impl BrowserSupervisor {
                     }
                     None => target.bounds.into_iter().collect(),
                 };
+                self.check_page_origin(tab_name, granted_caps, access)
+                    .await?;
                 pieces.into_iter().next().ok_or_else(|| {
                     BrowserError::InvalidArgument(format!(
                         "`{aria_ref}` has no visible layout box to screenshot"
@@ -466,9 +493,9 @@ impl BrowserSupervisor {
                             .dom_scroll_into_view(access.session_id.as_deref(), bid)
                             .await?;
                     }
+                    self.check_page_origin(&tab_name, granted_caps, &mut access)
+                        .await?;
                     if delta_x == 0.0 && delta_y == 0.0 {
-                        self.check_page_origin(&tab_name, granted_caps, &mut access)
-                            .await?;
                         return Ok(json!({
                             "tab": tab_name,
                             "scrolled_into_view": aria_ref,
@@ -481,14 +508,14 @@ impl BrowserSupervisor {
                 }
                 other => {
                     let located = Self::locate_rich_selector(&access, &other, true).await?;
+                    self.check_page_origin(&tab_name, granted_caps, &mut access)
+                        .await?;
                     if !located.found {
                         return Err(BrowserError::InvalidArgument(format!(
                             "selector `{raw_sel}` matched no element to scroll"
                         )));
                     }
                     if delta_x == 0.0 && delta_y == 0.0 {
-                        self.check_page_origin(&tab_name, granted_caps, &mut access)
-                            .await?;
                         return Ok(json!({
                             "tab": tab_name,
                             "scrolled_into_view": raw_sel,

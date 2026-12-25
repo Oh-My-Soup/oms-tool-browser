@@ -9,6 +9,7 @@ use crate::{
         payload::{CdpEvalResult, CdpRemoteObject},
     },
     error::BrowserError,
+    selectors::{BrowserSelector, ISOLATED_SELECTOR_HIT_TEST_FN},
 };
 
 /// Runs on the target of a click, with points in the viewport. Returns the index of the first point
@@ -146,19 +147,28 @@ impl CdpClient {
                 session_id,
             )
             .await?;
-        let reached = reply.pointer("/result/value");
-        if let Some(tag) = reached.and_then(Value::as_str) {
-            return Ok(Err(tag.to_owned()));
-        }
-        reached
-            .and_then(Value::as_u64)
-            .and_then(|index| usize::try_from(index).ok())
-            .and_then(|index| points.get(index))
-            .map(|point| Ok(*point))
-            .ok_or_else(|| BrowserError::CdpProtocol {
-                code: None,
-                message: "could not check which element a click reaches".to_owned(),
-            })
+        parse_hit_test_reply(&reply, points)
+    }
+
+    /// Verify via isolated-world `elementsFromPoint` that a click at one of `points` reaches the
+    /// resolved rich selector (and every ancestor iframe boundary) without being occluded or cut off.
+    pub(crate) async fn dom_first_reached_selector_point(
+        &self,
+        session_id: Option<&str>,
+        selector: &BrowserSelector,
+        points: &[(f64, f64)],
+    ) -> Result<Result<(f64, f64), String>, BrowserError> {
+        let selector_val = serde_json::to_value(selector)
+            .map_err(|error| BrowserError::InvalidArgument(format!("invalid selector: {error}")))?;
+        let reply = self
+            .call_in_isolated_world(
+                session_id,
+                ISOLATED_SELECTOR_HIT_TEST_FN,
+                vec![selector_val, json!(points)],
+                true,
+            )
+            .await?;
+        parse_hit_test_reply(&reply, points)
     }
 
     /// Resolve the document root node inside the `oms-tool-browser` isolated world and run a
@@ -351,6 +361,7 @@ impl CdpClient {
             .get("exceptionDetails")
             .and_then(|ed| {
                 ed.pointer("/exception/description")
+                    .or_else(|| ed.pointer("/exception/value"))
                     .or_else(|| ed.get("text"))
                     .and_then(Value::as_str)
             })
@@ -379,6 +390,25 @@ impl CdpClient {
             exception_text,
         })
     }
+}
+
+fn parse_hit_test_reply(
+    reply: &Value,
+    points: &[(f64, f64)],
+) -> Result<Result<(f64, f64), String>, BrowserError> {
+    let reached = reply.pointer("/result/value");
+    if let Some(tag) = reached.and_then(Value::as_str) {
+        return Ok(Err(tag.to_owned()));
+    }
+    reached
+        .and_then(Value::as_u64)
+        .and_then(|index| usize::try_from(index).ok())
+        .and_then(|index| points.get(index))
+        .map(|point| Ok(*point))
+        .ok_or_else(|| BrowserError::CdpProtocol {
+            code: None,
+            message: "could not check which element a click reaches".to_owned(),
+        })
 }
 
 /// The box around each quad of a `DOM.getContentQuads` reply, without the empty ones.

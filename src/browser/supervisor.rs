@@ -5,7 +5,11 @@ mod page_actions;
 mod rich_actions;
 mod state_actions;
 
-use std::{collections::BTreeMap, path::Path, time::Duration};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use oms_contracts::CapabilitySpec;
 use serde::{Deserialize, Serialize};
@@ -28,6 +32,7 @@ use crate::{
     cdp::{CdpClient, CdpTargetInfo},
     error::BrowserError,
     launcher::ManagedBrowserLauncher,
+    path_confinement::validate_private_storage_root,
     policy::{BrowserSecurityPolicy, NormalizedOrigin, is_loopback_relay_url},
     screenshot::ScreenshotDiffTracker,
 };
@@ -126,6 +131,18 @@ impl BrowserSupervisor {
                         .to_owned(),
                 )
             })
+    }
+
+    /// Configured private root for raw `storage_state` credential files — MUST be explicitly
+    /// configured, strictly disjoint from `workspace_root`, and outside any git repository.
+    pub(super) fn storage_state_root(&self) -> Result<PathBuf, BrowserError> {
+        let configured = self.config.storage_state_dir.as_deref().ok_or_else(|| {
+            BrowserError::InvalidArgument(
+                "persisting or loading raw `storage_state` files requires a dedicated private `storage_state_dir` outside `workspace_root`"
+                    .to_owned(),
+            )
+        })?;
+        validate_private_storage_root(configured, self.config.workspace_root.as_deref())
     }
 
     /// Origin of the page that a tab shows. `None` for an empty page.

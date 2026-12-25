@@ -146,6 +146,10 @@ impl TabTelemetry {
         guard.trace.start()
     }
 
+    pub(super) fn is_trace_active(&self) -> bool {
+        self.state.lock().is_ok_and(|guard| guard.trace.is_active())
+    }
+
     pub(super) fn cancel_trace(&self) {
         if let Ok(mut guard) = self.state.lock() {
             if guard.trace.is_active() {

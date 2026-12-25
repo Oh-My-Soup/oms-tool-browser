@@ -20,10 +20,12 @@ struct CliOptions {
     chrome_path: Option<PathBuf>,
     workspace_root: Option<PathBuf>,
     download_dir: Option<PathBuf>,
+    storage_state_dir: Option<PathBuf>,
     mode: BrowserMode,
     allowed_origins: Vec<String>,
     subresource_rule: SubresourceRule,
     allow_eval: bool,
+    allow_storage_state_export: bool,
     timeout_ms: Option<u64>,
 }
 
@@ -38,10 +40,12 @@ where
     let mut chrome_path = None;
     let mut workspace_root = None;
     let mut download_dir = None;
+    let mut storage_state_dir = None;
     let mut mode = BrowserMode::Headless;
     let mut allowed_origins = Vec::new();
     let mut subresource_rule = SubresourceRule::default();
     let mut allow_eval = false;
+    let mut allow_storage_state_export = false;
     let mut timeout_ms = None;
 
     while let Some(arg) = iter.next() {
@@ -84,6 +88,13 @@ where
             download_dir = Some(PathBuf::from(val));
         } else if let Some(val) = arg.strip_prefix("--download-dir=") {
             download_dir = Some(PathBuf::from(val));
+        } else if arg == "--storage-state-dir" {
+            let val = iter
+                .next()
+                .ok_or_else(|| "missing value for --storage-state-dir".to_owned())?;
+            storage_state_dir = Some(PathBuf::from(val));
+        } else if let Some(val) = arg.strip_prefix("--storage-state-dir=") {
+            storage_state_dir = Some(PathBuf::from(val));
         } else if arg == "--allow-origin" {
             let val = iter
                 .next()
@@ -99,6 +110,8 @@ where
             mode = BrowserMode::Visible;
         } else if arg == "--allow-eval" {
             allow_eval = true;
+        } else if arg == "--allow-storage-state-export" {
+            allow_storage_state_export = true;
         } else if arg == "--timeout-ms" {
             let val = iter
                 .next()
@@ -124,10 +137,12 @@ where
         chrome_path,
         workspace_root,
         download_dir,
+        storage_state_dir,
         mode,
         allowed_origins,
         subresource_rule,
         allow_eval,
+        allow_storage_state_export,
         timeout_ms,
     })
 }
@@ -143,6 +158,7 @@ fn main() -> ExitCode {
 
     let mut policy = BrowserSecurityPolicy::new()
         .with_browser_eval(opts.allow_eval)
+        .with_browser_storage_state_export(opts.allow_storage_state_export)
         .with_subresource_rule(opts.subresource_rule);
     for origin in &opts.allowed_origins {
         match policy.with_allowed_origin(origin) {
@@ -173,6 +189,9 @@ fn main() -> ExitCode {
     if let Some(dir) = opts.download_dir {
         config = config.with_download_dir(dir);
     }
+    if let Some(dir) = opts.storage_state_dir {
+        config = config.with_storage_state_dir(dir);
+    }
     if let Some(ms) = opts.timeout_ms {
         config = config.with_command_timeout_ms(ms);
     }
@@ -197,6 +216,8 @@ mod tests {
         assert_eq!(defaults.connection_epoch, ConnectionEpoch::initial());
         assert_eq!(defaults.mode, BrowserMode::Headless);
         assert!(!defaults.allow_eval);
+        assert!(!defaults.allow_storage_state_export);
+        assert_eq!(defaults.storage_state_dir, None);
         assert_eq!(defaults.subresource_rule, SubresourceRule::GrantedOrigins);
         assert_eq!(defaults.auto_launch, None);
 
@@ -209,11 +230,13 @@ mod tests {
             "--chrome-path=/usr/bin/chromium",
             "--workspace-root=/tmp/work",
             "--download-dir=/tmp/dl",
+            "--storage-state-dir=/tmp/private-state",
             "--visible",
             "--allow-origin",
             "https://example.com",
             "--allow-public-subresources",
             "--allow-eval",
+            "--allow-storage-state-export",
             "--timeout-ms=5000",
         ]))
         .expect("configured");
@@ -229,10 +252,15 @@ mod tests {
         );
         assert_eq!(configured.workspace_root, Some(PathBuf::from("/tmp/work")));
         assert_eq!(configured.download_dir, Some(PathBuf::from("/tmp/dl")));
+        assert_eq!(
+            configured.storage_state_dir,
+            Some(PathBuf::from("/tmp/private-state"))
+        );
         assert_eq!(configured.mode, BrowserMode::Visible);
         assert_eq!(configured.allowed_origins, vec!["https://example.com"]);
         assert_eq!(configured.subresource_rule, SubresourceRule::PublicOrigins);
         assert!(configured.allow_eval);
+        assert!(configured.allow_storage_state_export);
         assert_eq!(configured.timeout_ms, Some(5000));
 
         assert!(parse_cli_args(args(&["oms-tool-browser", "--connection-epoch", "0"])).is_err());

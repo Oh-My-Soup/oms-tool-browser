@@ -90,13 +90,15 @@ pub use path_confinement::{
     MAX_CONFINED_WRITE_BYTES, MAX_DOWNLOAD_FILENAME_LEN, MAX_UPLOAD_FILES,
     canonicalize_confinement_root, read_confined_bytes_bounded, resolve_confined_directory,
     resolve_confined_existing_file, resolve_confined_upload_files, resolve_confined_write_path,
-    sanitize_download_filename, write_confined_bytes,
+    sanitize_download_filename, validate_private_storage_root, write_confined_bytes,
+    write_confined_private_bytes,
 };
 pub use policy::{
-    BROWSER_EVAL_CAPABILITY_HANDLE, BROWSER_NAV_CAPABILITY_HANDLE, BrowserActionAuthority,
-    BrowserActionKind, BrowserCapability, BrowserSecurityPolicy, GrantRule, NormalizedOrigin,
-    SubresourceRule, classify_browser_action, is_loopback_relay_url, validate_navigation_url,
-    validate_navigation_url_with_options,
+    BROWSER_EVAL_CAPABILITY_HANDLE, BROWSER_NAV_CAPABILITY_HANDLE,
+    BROWSER_STORAGE_STATE_EXPORT_OPERATION, BROWSER_STORAGE_STATE_SECRET_HANDLE,
+    BrowserActionAuthority, BrowserActionKind, BrowserCapability, BrowserSecurityPolicy, GrantRule,
+    NormalizedOrigin, SubresourceRule, classify_browser_action, is_loopback_relay_url,
+    validate_navigation_url, validate_navigation_url_with_options,
 };
 pub use screenshot::{
     ImageDimensions, MAX_DIFF_SCOPES_PER_TAB, MAX_SCREENSHOT_BYTES, ScreenshotDiffBaseline,
@@ -116,7 +118,8 @@ pub use telemetry::{
     MAX_CONSOLE_TEXT_BYTES, MAX_HAR_ENTRIES, MAX_NETWORK_RING_CAPACITY, MAX_TRACE_BYTES,
     MAX_TRACE_EVENTS, MAX_TRACKED_DOWNLOADS, NetworkEntry, NetworkQuery, NetworkRingBuffer,
     NetworkSnapshot, REDACTED_VALUE, TraceCollector, TraceStopReport, TrackedDownload,
-    is_sensitive_header_name, redact_sensitive_headers,
+    is_sensitive_header_name, is_sensitive_query_param, redact_sensitive_headers,
+    redact_sensitive_url,
 };
 use tokio::sync::Mutex;
 

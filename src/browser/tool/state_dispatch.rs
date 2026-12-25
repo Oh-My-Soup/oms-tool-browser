@@ -166,13 +166,8 @@ pub(super) async fn run_storage_state_action(
             let loaded_state = if let Some(inline) = &input.storage_state {
                 inline.clone()
             } else if let Some(path) = input.effective_save_path() {
-                let root = sup.config().workspace_root.as_deref().ok_or_else(|| {
-                    SdkError::InvalidArgument(
-                        "importing storage_state from `path` requires configured `workspace_root`"
-                            .to_owned(),
-                    )
-                })?;
-                let raw = read_confined_bytes_bounded(root, path, MAX_STORAGE_STATE_FILE_BYTES)?;
+                let root = sup.storage_state_root()?;
+                let raw = read_confined_bytes_bounded(&root, path, MAX_STORAGE_STATE_FILE_BYTES)?;
                 serde_json::from_slice::<BrowserStorageState>(&raw).map_err(|error| {
                     SdkError::InvalidArgument(format!("invalid storage_state JSON: {error}"))
                 })?

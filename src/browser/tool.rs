@@ -10,8 +10,8 @@ use std::{collections::BTreeMap, future::Future, sync::Arc};
 use async_trait::async_trait;
 use oms_contracts::{
     ApprovalSeverity, CapabilitySpec, ConflictFootprint, MountMode, NetworkProtocol,
-    RedirectPolicy, ResourceHandleId, SchedulingClass, SpeculationClass, ToolDescriptor,
-    ToolInvocation, ToolOutput,
+    RedirectPolicy, ResourceHandleId, SchedulingClass, SecretHandleId, SpeculationClass,
+    ToolDescriptor, ToolInvocation, ToolOutput,
 };
 use oms_sdk::{CancelSignal, SdkError, Tool, ToolExecutionContext};
 use serde_json::Value;
@@ -23,7 +23,9 @@ use crate::{
     aria::{AriaRefTarget, CompiledAriaSnapshot, MAX_PAGE_TEXT_BYTES},
     browser::{config::BrowserToolConfig, supervisor::BrowserSupervisor, tab::normalize_tab_name},
     policy::{
-        BROWSER_NAV_CAPABILITY_HANDLE, BrowserActionKind, NormalizedOrigin, classify_browser_action,
+        BROWSER_NAV_CAPABILITY_HANDLE, BROWSER_STORAGE_STATE_EXPORT_OPERATION,
+        BROWSER_STORAGE_STATE_SECRET_HANDLE, BrowserActionKind, NormalizedOrigin,
+        classify_browser_action,
     },
 };
 
@@ -230,6 +232,39 @@ impl Tool for BrowserTool {
                     Some(url) => CallPage::Url(url),
                 };
                 capabilities.extend(page_capabilities(&self.supervisor, page)?);
+            }
+            BrowserActionKind::StorageState => {
+                capabilities.extend(page_capabilities(
+                    &self.supervisor,
+                    CallPage::ShownIn(input.name.as_deref()),
+                )?);
+                let is_export = input
+                    .operation
+                    .as_deref()
+                    .unwrap_or("export")
+                    .trim()
+                    .eq_ignore_ascii_case("export");
+                if is_export {
+                    if let Ok(supervisor) = self.supervisor.try_lock() {
+                        let destination_origin =
+                            supervisor.shown_origin(input.name.as_deref())?.map_or_else(
+                                || "about:blank".to_owned(),
+                                |orig| orig.as_str().to_owned(),
+                            );
+                        #[expect(
+                            clippy::expect_used,
+                            reason = "the handle is a non-empty string constant that always validates"
+                        )]
+                        let secret_handle =
+                            SecretHandleId::new(BROWSER_STORAGE_STATE_SECRET_HANDLE)
+                                .expect("static secret handle valid");
+                        capabilities.push(CapabilitySpec::SecretUse {
+                            secret_handle,
+                            destination_origin,
+                            operation: BROWSER_STORAGE_STATE_EXPORT_OPERATION.to_owned(),
+                        });
+                    }
+                }
             }
             _ => capabilities.extend(page_capabilities(
                 &self.supervisor,

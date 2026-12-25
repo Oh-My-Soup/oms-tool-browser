@@ -9,6 +9,13 @@ pub const BROWSER_EVAL_CAPABILITY_HANDLE: &str = "browser-eval";
 /// Opaque resource handle representing standard browser navigation/interaction (`open`, `navigate`, `snapshot`, `click`, etc.).
 pub const BROWSER_NAV_CAPABILITY_HANDLE: &str = "browser-navigate";
 
+/// Opaque secret handle required in `CapabilitySpec::SecretUse` to export raw session credentials
+/// (`storage_state`), keeping raw cookie and web-storage secrets isolated behind explicit high-risk authority.
+pub const BROWSER_STORAGE_STATE_SECRET_HANDLE: &str = "browser-storage-state";
+
+/// Operation identifier paired with [`BROWSER_STORAGE_STATE_SECRET_HANDLE`] in `CapabilitySpec::SecretUse`.
+pub const BROWSER_STORAGE_STATE_EXPORT_OPERATION: &str = "storage_state_export";
+
 /// High-level browser action discriminator used for scheduling and approval classification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -87,7 +94,6 @@ pub fn classify_browser_action(action: BrowserActionKind) -> BrowserActionAuthor
         | BrowserActionKind::SelectOption
         | BrowserActionKind::SetChecked
         | BrowserActionKind::Cookies
-        | BrowserActionKind::StorageState
         | BrowserActionKind::Downloads
         | BrowserActionKind::Dialog
         | BrowserActionKind::Emulate
@@ -99,7 +105,7 @@ pub fn classify_browser_action(action: BrowserActionKind) -> BrowserActionAuthor
             approval_severity: ApprovalSeverity::Medium,
             requires_browser_eval: false,
         },
-        BrowserActionKind::UploadFile => BrowserActionAuthority {
+        BrowserActionKind::UploadFile | BrowserActionKind::StorageState => BrowserActionAuthority {
             scheduling_class: SchedulingClass::Write,
             approval_severity: ApprovalSeverity::High,
             requires_browser_eval: false,
@@ -120,4 +126,6 @@ pub enum BrowserCapability {
     BrowserNavigate,
     /// Arbitrary page JavaScript evaluation (`Runtime.evaluate`), gated behind `SchedulingClass::Exec` + `ApprovalSeverity::High`.
     BrowserEval,
+    /// Raw browser session credential export (`storage_state`), gated behind explicit `SecretUse` authority + `ApprovalSeverity::High`.
+    BrowserStorageStateExport,
 }

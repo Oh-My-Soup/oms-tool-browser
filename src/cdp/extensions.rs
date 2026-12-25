@@ -4,8 +4,10 @@
 use serde_json::{Value, json};
 
 use crate::{
-    cdp::client::CdpClient, emulation::GeolocationOverride, error::BrowserError,
-    storage::BrowserCookie,
+    cdp::client::CdpClient,
+    emulation::GeolocationOverride,
+    error::BrowserError,
+    storage::{BrowserCookie, resolve_host_only_cookie_url},
 };
 
 impl CdpClient {
@@ -88,38 +90,36 @@ impl CdpClient {
         Ok(cookies)
     }
 
-    /// `Network.setCookies` -> applies validated cookies to the browser session.
+    /// `Network.setCookies` -> applies validated cookies to the browser session as host-only
+    /// cookies (always passing `url` and omitting `domain` so Chromium never widens a bare domain
+    /// into a `.domain` subdomain wildcard, and populating `fallback_url` when a cookie omits both
+    /// `url` and `domain`).
     pub async fn network_set_cookies(
         &self,
         session_id: Option<&str>,
         cookies: &[BrowserCookie],
+        fallback_url: Option<&str>,
     ) -> Result<(), BrowserError> {
-        let wire: Vec<Value> = cookies
-            .iter()
-            .map(|cookie| {
-                let mut obj = serde_json::Map::new();
-                obj.insert("name".to_owned(), json!(cookie.name));
-                obj.insert("value".to_owned(), json!(cookie.value));
-                if let Some(url) = &cookie.url {
-                    obj.insert("url".to_owned(), json!(url));
-                }
-                if let Some(domain) = &cookie.domain {
-                    obj.insert("domain".to_owned(), json!(domain));
-                }
-                if let Some(path) = &cookie.path {
-                    obj.insert("path".to_owned(), json!(path));
-                }
-                if let Some(expires) = cookie.expires {
-                    obj.insert("expires".to_owned(), json!(expires));
-                }
-                obj.insert("httpOnly".to_owned(), json!(cookie.http_only));
-                obj.insert("secure".to_owned(), json!(cookie.secure));
-                if let Some(same_site) = &cookie.same_site {
-                    obj.insert("sameSite".to_owned(), json!(same_site));
-                }
-                Value::Object(obj)
-            })
-            .collect();
+        let mut wire = Vec::with_capacity(cookies.len());
+        for cookie in cookies {
+            let resolved_url = resolve_host_only_cookie_url(cookie, fallback_url)?;
+            let mut obj = serde_json::Map::new();
+            obj.insert("name".to_owned(), json!(cookie.name));
+            obj.insert("value".to_owned(), json!(cookie.value));
+            obj.insert("url".to_owned(), json!(resolved_url));
+            if let Some(path) = &cookie.path {
+                obj.insert("path".to_owned(), json!(path));
+            }
+            if let Some(expires) = cookie.expires {
+                obj.insert("expires".to_owned(), json!(expires));
+            }
+            obj.insert("httpOnly".to_owned(), json!(cookie.http_only));
+            obj.insert("secure".to_owned(), json!(cookie.secure));
+            if let Some(same_site) = &cookie.same_site {
+                obj.insert("sameSite".to_owned(), json!(same_site));
+            }
+            wire.push(Value::Object(obj));
+        }
         let _ = self
             .send_command("Network.setCookies", json!({ "cookies": wire }), session_id)
             .await?;

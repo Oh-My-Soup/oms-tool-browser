@@ -203,9 +203,10 @@ impl Tool for BrowserEvaluateTool {
         until_cancelled(&mut ctx.cancel, async {
             let mut sup = self.supervisor.lock().await;
             let res = sup
-                .evaluate_js(
+                .evaluate_js_with_limit(
                     input.name.as_deref(),
                     expr,
+                    max_bytes,
                     &invocation.granted_capabilities,
                 )
                 .await?;

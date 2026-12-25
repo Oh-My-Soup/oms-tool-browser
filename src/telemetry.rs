@@ -16,7 +16,7 @@ use serde_json::Value;
 pub use self::network::{
     DEFAULT_NETWORK_RING_CAPACITY, MAX_HAR_ENTRIES, MAX_NETWORK_RING_CAPACITY, NetworkEntry,
     NetworkQuery, NetworkRingBuffer, NetworkSnapshot, is_sensitive_header_name,
-    redact_sensitive_headers,
+    is_sensitive_query_param, redact_sensitive_headers, redact_sensitive_url,
 };
 use crate::{error::BrowserError, path_confinement::sanitize_download_filename};
 

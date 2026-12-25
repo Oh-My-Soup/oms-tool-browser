@@ -34,6 +34,12 @@ pub enum BrowserError {
     #[error("[EvalCapabilityDenied] browser JavaScript evaluation denied: {reason}")]
     EvalCapabilityDenied { reason: String },
 
+    /// Raw `storage_state` credential export invoked without explicit raw-secret capability grant.
+    #[error(
+        "[StorageStateCapabilityDenied] browser storage_state credential export denied: {reason}"
+    )]
+    StorageStateCapabilityDenied { reason: String },
+
     /// `[ref=eN]` handle is missing or invalidated by a subsequent navigation/snapshot.
     #[error(
         "[StaleAriaRef] ARIA element handle `{aria_ref}` not found in active snapshot; capture a fresh `snapshot` first"
@@ -90,7 +96,8 @@ impl From<BrowserError> for SdkError {
             | BrowserError::SchemeDenied { .. }
             | BrowserError::OriginNotGranted { .. }
             | BrowserError::RedirectOriginDenied { .. }
-            | BrowserError::EvalCapabilityDenied { .. } => {
+            | BrowserError::EvalCapabilityDenied { .. }
+            | BrowserError::StorageStateCapabilityDenied { .. } => {
                 SdkError::CapabilityDenied(err.to_string())
             }
             BrowserError::TabNotFound { .. } | BrowserError::StaleAriaRef { .. } => {

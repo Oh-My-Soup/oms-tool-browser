@@ -275,11 +275,11 @@ pub(super) fn browser_tool_input_schema() -> Value {
         ),
         (
             "path",
-            json!({ "type": "string", "description": "Workspace-confined path for file upload, screenshot save, HAR/trace/storage export, or download dir." }),
+            json!({ "type": "string", "description": "Workspace-confined path for file upload, screenshot save, HAR/trace export, or download dir (or private storage_state_dir path for storage_state)." }),
         ),
         (
             "save_path",
-            json!({ "type": "string", "description": "Alias of `path` for workspace-confined output save." }),
+            json!({ "type": "string", "description": "Alias of `path` for confined output save (private storage_state_dir for storage_state)." }),
         ),
         ("key", json!({ "type": "string" })),
         ("expression", json!({ "type": "string" })),

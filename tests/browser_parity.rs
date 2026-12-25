@@ -16,17 +16,20 @@ use std::{
 use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
 use oms_contracts::{
-    BlobRef, BranchId, CapabilitySpec, ContentBlock, ContentDigest, LogicalCallId, NetworkProtocol,
-    RedirectPolicy, ResourceHandleId, SessionId, ToolInvocation, TurnId,
+    ApprovalSeverity, BlobRef, BranchId, CapabilitySpec, ContentBlock, ContentDigest,
+    LogicalCallId, NetworkProtocol, RedirectPolicy, ResourceHandleId, SecretHandleId, SessionId,
+    ToolInvocation, TurnId,
 };
 use oms_sdk::{
     CancelSignal, DenyAllHostCapProxy, ProgressReporter, SdkError, Tool, ToolExecutionContext,
 };
 use oms_tool_browser::{
     BROWSER_EVAL_CAPABILITY_HANDLE, BROWSER_EVALUATE_TOOL_ID, BROWSER_NAV_CAPABILITY_HANDLE,
-    BROWSER_TOOL_ID, BrowserEvaluateTool, BrowserMode, BrowserSecurityPolicy, BrowserSupervisor,
-    BrowserTool, BrowserToolConfig, MAX_EVAL_EXPRESSION_BYTES, MAX_STORAGE_STATE_FILE_BYTES,
-    MAX_STORAGE_VALUE_BYTES, ManagedBrowserLaunchConfig, ManagedBrowserLauncher, REDACTED_VALUE,
+    BROWSER_STORAGE_STATE_EXPORT_OPERATION, BROWSER_STORAGE_STATE_SECRET_HANDLE, BROWSER_TOOL_ID,
+    BrowserActionKind, BrowserEvaluateTool, BrowserMode, BrowserSecurityPolicy, BrowserSupervisor,
+    BrowserTool, BrowserToolConfig, MAX_EVAL_EXPRESSION_BYTES, MAX_EVAL_RESULT_BYTES,
+    MAX_STORAGE_STATE_FILE_BYTES, MAX_STORAGE_VALUE_BYTES, ManagedBrowserLaunchConfig,
+    ManagedBrowserLauncher, REDACTED_VALUE, classify_browser_action,
 };
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -74,6 +77,15 @@ fn process_cap(handle: &str) -> CapabilitySpec {
     }
 }
 
+fn storage_state_secret_cap(origin: &str) -> CapabilitySpec {
+    CapabilitySpec::SecretUse {
+        secret_handle: SecretHandleId::new(BROWSER_STORAGE_STATE_SECRET_HANDLE)
+            .expect("valid secret handle"),
+        destination_origin: origin.to_owned(),
+        operation: BROWSER_STORAGE_STATE_EXPORT_OPERATION.to_owned(),
+    }
+}
+
 fn make_temp_dir(label: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "oms-browser-parity-{label}-{}-{}",
@@ -110,6 +122,16 @@ struct RichMockState {
     handled_dialogs: Vec<Value>,
     eval_expressions: Vec<String>,
     eval_response_override: Option<String>,
+    eval_exception_override: Option<String>,
+    override_frame_url: Option<String>,
+    switch_frame_url_on_locate: Option<String>,
+    hit_test_blocker: Option<String>,
+    write_storage_origin_override: Option<String>,
+    last_write_storage_payload: Option<Value>,
+    last_set_cookies_wire: Vec<Value>,
+    last_delete_cookies_wire: Vec<Value>,
+    detached_backend_node_ids: Vec<i64>,
+    disconnected_backend_node_ids: Vec<i64>,
     screenshot_bytes: Vec<u8>,
     ax_nodes: Vec<Value>,
     dom_a11y_supplement: Value,
@@ -202,6 +224,7 @@ impl RichMockServer {
                             .map(str::to_owned);
 
                         let mut post_events = Vec::new();
+                        let mut cdp_error: Option<Value> = None;
                         let result = {
                             let mut guard = st.lock().expect("mock state lock");
                             guard.commands.push((method.clone(), params.clone()));
@@ -220,11 +243,17 @@ impl RichMockServer {
                                 }
                                 "Target.getTargets" => json!({ "targetInfos": [] }),
                                 "Target.closeTarget" => json!({ "success": true }),
-                                "Page.getFrameTree" => json!({
-                                    "frameTree": {
-                                        "frame": { "id": "frame-main", "url": current_url }
-                                    }
-                                }),
+                                "Page.getFrameTree" => {
+                                    let frame_url = guard
+                                        .override_frame_url
+                                        .as_deref()
+                                        .unwrap_or(current_url.as_str());
+                                    json!({
+                                        "frameTree": {
+                                            "frame": { "id": "frame-main", "url": frame_url }
+                                        }
+                                    })
+                                }
                                 "Page.navigate" => {
                                     let url = params["url"].as_str().unwrap_or("").to_owned();
                                     current_url.clone_from(&url);
@@ -256,13 +285,21 @@ impl RichMockServer {
                                         .get("backendNodeId")
                                         .and_then(Value::as_i64)
                                         .unwrap_or(1);
-                                    json!({
-                                        "object": {
-                                            "type": "object",
-                                            "subtype": "node",
-                                            "objectId": format!("obj-{bid}")
-                                        }
-                                    })
+                                    if guard.detached_backend_node_ids.contains(&bid) {
+                                        cdp_error = Some(json!({
+                                            "code": -32000,
+                                            "message": "No node with given id found"
+                                        }));
+                                        Value::Null
+                                    } else {
+                                        json!({
+                                            "object": {
+                                                "type": "object",
+                                                "subtype": "node",
+                                                "objectId": format!("obj-{bid}")
+                                            }
+                                        })
+                                    }
                                 }
                                 "DOM.getContentQuads" => json!({
                                     "quads": [[100.0, 120.0, 220.0, 120.0, 220.0, 160.0, 100.0, 160.0]]
@@ -293,6 +330,11 @@ impl RichMockServer {
                                         })
                                     } else if decl.contains("scrollIntoView") {
                                         // ISOLATED_LOCATE_ELEMENT_FN
+                                        if let Some(next_url) =
+                                            guard.switch_frame_url_on_locate.take()
+                                        {
+                                            guard.override_frame_url = Some(next_url);
+                                        }
                                         guard.selector_poll_count += 1;
                                         let ready = guard.selector_poll_count
                                             >= guard.selector_ready_after_polls;
@@ -369,14 +411,48 @@ impl RichMockServer {
                                         })
                                     } else if decl.contains("window.localStorage.setItem") {
                                         // ISOLATED_WRITE_STORAGE_FN
-                                        let payload = &params["arguments"][0]["value"];
-                                        if let Some(arr) = payload["local_storage"].as_array() {
-                                            guard.local_storage.clone_from(arr);
+                                        let payload = params["arguments"][0]["value"].clone();
+                                        guard.last_write_storage_payload = Some(payload.clone());
+                                        if let Some(actual_origin) =
+                                            guard.write_storage_origin_override.clone()
+                                        {
+                                            let expected =
+                                                payload["expected_origin"].as_str().unwrap_or("");
+                                            if actual_origin == expected {
+                                                if let Some(arr) =
+                                                    payload["local_storage"].as_array()
+                                                {
+                                                    guard.local_storage.clone_from(arr);
+                                                }
+                                                if let Some(arr) =
+                                                    payload["session_storage"].as_array()
+                                                {
+                                                    guard.session_storage.clone_from(arr);
+                                                }
+                                                json!({ "result": { "value": { "ok": true } } })
+                                            } else {
+                                                json!({
+                                                    "result": {
+                                                        "value": {
+                                                            "ok": false,
+                                                            "mismatch": true,
+                                                            "origin": actual_origin,
+                                                            "expected_origin": expected,
+                                                            "error": "live document origin does not match expected_origin"
+                                                        }
+                                                    }
+                                                })
+                                            }
+                                        } else {
+                                            if let Some(arr) = payload["local_storage"].as_array() {
+                                                guard.local_storage.clone_from(arr);
+                                            }
+                                            if let Some(arr) = payload["session_storage"].as_array()
+                                            {
+                                                guard.session_storage.clone_from(arr);
+                                            }
+                                            json!({ "result": { "value": { "ok": true } } })
                                         }
-                                        if let Some(arr) = payload["session_storage"].as_array() {
-                                            guard.session_storage.clone_from(arr);
-                                        }
-                                        json!({ "result": { "value": { "ok": true } } })
                                     } else if decl.contains("window.localStorage") {
                                         // ISOLATED_READ_STORAGE_FN
                                         json!({
@@ -388,6 +464,16 @@ impl RichMockServer {
                                                 }
                                             }
                                         })
+                                    } else if decl.contains("this.isConnected") {
+                                        // ISOLATED_NODE_IS_CONNECTED_FN
+                                        let oid = params["objectId"].as_str().unwrap_or("");
+                                        let bid = oid
+                                            .strip_prefix("obj-")
+                                            .and_then(|raw| raw.parse::<i64>().ok())
+                                            .unwrap_or(0);
+                                        let connected =
+                                            !guard.disconnected_backend_node_ids.contains(&bid);
+                                        json!({ "result": { "value": connected } })
                                     } else if decl.contains("imagesMissingAlt") {
                                         // ISOLATED_DOM_A11Y_AUDIT_FN
                                         json!({
@@ -396,8 +482,12 @@ impl RichMockServer {
                                             }
                                         })
                                     } else {
-                                        // HIT_TEST
-                                        json!({ "result": { "value": 0 } })
+                                        // HIT_TEST / ISOLATED_SELECTOR_HIT_TEST_FN
+                                        if let Some(blocker) = &guard.hit_test_blocker {
+                                            json!({ "result": { "value": blocker } })
+                                        } else {
+                                            json!({ "result": { "value": 0 } })
+                                        }
                                     }
                                 }
                                 "Input.dispatchMouseEvent" => {
@@ -408,16 +498,29 @@ impl RichMockServer {
                                     let expr =
                                         params["expression"].as_str().unwrap_or("").to_owned();
                                     guard.eval_expressions.push(expr.clone());
-                                    let val = guard
-                                        .eval_response_override
-                                        .clone()
-                                        .unwrap_or_else(|| format!("eval:{expr}"));
-                                    json!({
-                                        "result": {
-                                            "type": "string",
-                                            "value": val
-                                        }
-                                    })
+                                    if let Some(exc) = guard.eval_exception_override.clone() {
+                                        json!({
+                                            "result": { "type": "object", "subtype": "error" },
+                                            "exceptionDetails": {
+                                                "text": "Uncaught",
+                                                "exception": {
+                                                    "type": "string",
+                                                    "description": exc
+                                                }
+                                            }
+                                        })
+                                    } else {
+                                        let val = guard
+                                            .eval_response_override
+                                            .clone()
+                                            .unwrap_or_else(|| format!("eval:{expr}"));
+                                        json!({
+                                            "result": {
+                                                "type": "string",
+                                                "value": val
+                                            }
+                                        })
+                                    }
                                 }
                                 "Page.captureScreenshot" => {
                                     let b64 = base64::engine::general_purpose::STANDARD
@@ -427,11 +530,13 @@ impl RichMockServer {
                                 "Network.getCookies" => json!({ "cookies": guard.cookies }),
                                 "Network.setCookies" => {
                                     if let Some(list) = params["cookies"].as_array() {
+                                        guard.last_set_cookies_wire = list.clone();
                                         guard.cookies.extend(list.iter().cloned());
                                     }
                                     json!({})
                                 }
                                 "Network.deleteCookies" => {
+                                    guard.last_delete_cookies_wire.push(params.clone());
                                     let target_name = params["name"].as_str().unwrap_or("");
                                     guard.cookies.retain(|cookie| {
                                         cookie["name"].as_str() != Some(target_name)
@@ -462,7 +567,11 @@ impl RichMockServer {
                             }
                         };
 
-                        let mut resp = json!({ "id": id, "result": result });
+                        let mut resp = if let Some(err) = cdp_error {
+                            json!({ "id": id, "error": err })
+                        } else {
+                            json!({ "id": id, "result": result })
+                        };
                         if let Some(sid) = &session_id {
                             resp["sessionId"] = json!(sid);
                         }
@@ -1111,9 +1220,11 @@ async fn rich_cdp_actions_selectors_confined_uploads_and_bounded_waits_work() {
 async fn console_network_har_cookies_storage_downloads_dialogs_emulation_tracing_diffs_and_a11y() {
     let server = RichMockServer::start().await;
     let workspace = make_temp_dir("telemetry-suite");
+    let private_storage = make_temp_dir("telemetry-private-state");
     let tool = BrowserTool::new(
         BrowserToolConfig::new(&server.ws_url)
             .with_workspace_root(&workspace)
+            .with_storage_state_dir(&private_storage)
             .with_policy(
                 BrowserSecurityPolicy::new()
                     .with_allowed_origin("https://portal.example.com")
@@ -1121,6 +1232,8 @@ async fn console_network_har_cookies_storage_downloads_dialogs_emulation_tracing
             ),
     );
     let caps = portal_caps();
+    let mut export_caps = caps.clone();
+    export_caps.push(storage_state_secret_cap("https://portal.example.com"));
 
     tool.execute(
         make_invocation(
@@ -1350,18 +1463,33 @@ async fn console_network_har_cookies_storage_downloads_dialogs_emulation_tracing
                     "operation": "export",
                     "path": "exports/state.json"
                 }),
-                caps.clone(),
+                export_caps,
             ),
             make_ctx(8),
         )
         .await
-        .expect("export storage_state");
+        .expect("export storage_state with SecretUse and private storage_state_dir");
     let export_text = format!(
         "{:?} {}",
         export_state.content_blocks, export_state.details_json
     );
     assert!(!export_text.contains("ultra-secret-session-cookie-value"));
     assert!(!export_text.contains("secret-local-token"));
+    assert!(
+        !workspace.join("exports/state.json").exists(),
+        "raw storage_state must never be written into workspace_root"
+    );
+    assert!(private_storage.join("exports/state.json").exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = fs::metadata(private_storage.join("exports/state.json"))
+            .expect("private state metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
 
     let import_state = tool
         .execute(
@@ -1697,6 +1825,7 @@ async fn console_network_har_cookies_storage_downloads_dialogs_emulation_tracing
     );
 
     drop(fs::remove_dir_all(&workspace));
+    drop(fs::remove_dir_all(&private_storage));
 }
 
 #[tokio::test]
@@ -1794,9 +1923,11 @@ async fn browser_evaluate_tool_enforces_explicit_capability_grant_and_bounds_res
 async fn cookies_and_storage_state_reject_include_values_and_enforce_policy_and_size_bounds() {
     let server = RichMockServer::start().await;
     let workspace = make_temp_dir("cookie-storage-hardening");
+    let private_storage = make_temp_dir("cookie-storage-private");
     let tool = BrowserTool::new(
         BrowserToolConfig::new(&server.ws_url)
             .with_workspace_root(&workspace)
+            .with_storage_state_dir(&private_storage)
             .with_policy(
                 BrowserSecurityPolicy::new()
                     .with_allowed_origin("https://portal.example.com")
@@ -1921,8 +2052,8 @@ async fn cookies_and_storage_state_reject_include_values_and_enforce_policy_and_
     assert!(matches!(oversized_inline, SdkError::InvalidArgument(_)));
     assert!(!oversized_inline.to_string().contains("TOPSECRET-"));
 
-    // 4. Oversized storage_state file on disk fails closed before JSON deserialization.
-    let huge_file = workspace.join("exports/huge-state.json");
+    // Oversized storage_state file in private storage_state_dir fails closed before JSON parse.
+    let huge_file = private_storage.join("exports/huge-state.json");
     fs::create_dir_all(huge_file.parent().expect("parent")).expect("mkdir");
     fs::write(&huge_file, vec![b' '; MAX_STORAGE_STATE_FILE_BYTES + 16]).expect("write huge");
     let oversized_file_err = tool
@@ -1942,8 +2073,13 @@ async fn cookies_and_storage_state_reject_include_values_and_enforce_policy_and_
         .await
         .expect_err("oversized storage_state file must be rejected before JSON parse");
     assert!(matches!(oversized_file_err, SdkError::InvalidArgument(_)));
+    assert!(
+        oversized_file_err.to_string().contains("exceeds maximum"),
+        "expected size bound error, got {oversized_file_err}"
+    );
 
     drop(fs::remove_dir_all(&workspace));
+    drop(fs::remove_dir_all(&private_storage));
 }
 
 #[tokio::test]
@@ -2158,4 +2294,715 @@ async fn supervisor_falls_back_to_managed_launch_when_explicit_cdp_url_is_unreac
 
     supervisor.shutdown().await.expect("shutdown");
     drop(fs::remove_dir_all(&temp_root));
+}
+
+#[tokio::test]
+async fn storage_state_export_requires_high_severity_secret_grant_and_private_dir_outside_workspace()
+ {
+    let authority = classify_browser_action(BrowserActionKind::StorageState);
+    assert_eq!(authority.approval_severity, ApprovalSeverity::High);
+
+    let server = RichMockServer::start().await;
+    let workspace = make_temp_dir("storage-secret-ws");
+    let private_dir = make_temp_dir("storage-secret-priv");
+
+    let no_priv_tool = BrowserTool::new(
+        BrowserToolConfig::new(&server.ws_url)
+            .with_workspace_root(&workspace)
+            .with_policy(
+                BrowserSecurityPolicy::new()
+                    .with_allowed_origin("https://portal.example.com")
+                    .expect("origin"),
+            ),
+    );
+    let nav_only = portal_caps();
+    no_priv_tool
+        .execute(
+            make_invocation(
+                1,
+                BROWSER_TOOL_ID,
+                json!({ "action": "open", "url": "https://portal.example.com/account" }),
+                nav_only.clone(),
+            ),
+            make_ctx(1),
+        )
+        .await
+        .expect("open");
+
+    let required = no_priv_tool
+        .invocation_capabilities(&json!({
+            "action": "storage_state",
+            "operation": "export",
+            "path": "session.json"
+        }))
+        .expect("invocation capabilities");
+    assert!(
+        required.contains(&storage_state_secret_cap("https://portal.example.com")),
+        "expected origin-bound SecretUse in {required:?}"
+    );
+
+    let before_cmds = server.state.lock().expect("lock").commands.len();
+    let denied = no_priv_tool
+        .execute(
+            make_invocation(
+                2,
+                BROWSER_TOOL_ID,
+                json!({
+                    "action": "storage_state",
+                    "operation": "export",
+                    "path": "session.json"
+                }),
+                nav_only.clone(),
+            ),
+            make_ctx(2),
+        )
+        .await
+        .expect_err("export without SecretUse grant must fail closed");
+    assert!(
+        matches!(&denied, SdkError::CapabilityDenied(msg) if msg.contains("StorageStateCapabilityDenied")),
+        "got {denied:?}"
+    );
+    assert_eq!(
+        server.state.lock().expect("lock").commands.len(),
+        before_cmds,
+        "denied storage_state export must not touch CDP"
+    );
+
+    let mut portal_export_caps = nav_only.clone();
+    portal_export_caps.push(storage_state_secret_cap("https://portal.example.com"));
+    let missing_dir = no_priv_tool
+        .execute(
+            make_invocation(
+                3,
+                BROWSER_TOOL_ID,
+                json!({
+                    "action": "storage_state",
+                    "operation": "export",
+                    "path": "session.json"
+                }),
+                portal_export_caps.clone(),
+            ),
+            make_ctx(3),
+        )
+        .await
+        .expect_err("export without dedicated private storage_state_dir must fail closed");
+    assert!(matches!(missing_dir, SdkError::InvalidArgument(_)));
+    assert!(!workspace.join("session.json").exists());
+
+    let priv_tool = BrowserTool::new(
+        BrowserToolConfig::new(&server.ws_url)
+            .with_workspace_root(&workspace)
+            .with_storage_state_dir(&private_dir)
+            .with_policy(
+                BrowserSecurityPolicy::new()
+                    .with_allowed_origin("https://portal.example.com")
+                    .expect("origin"),
+            ),
+    );
+    priv_tool
+        .execute(
+            make_invocation(
+                4,
+                BROWSER_TOOL_ID,
+                json!({ "action": "open", "url": "https://portal.example.com/account" }),
+                nav_only.clone(),
+            ),
+            make_ctx(4),
+        )
+        .await
+        .expect("open");
+    let mut wrong_origin_caps = nav_only;
+    wrong_origin_caps.push(storage_state_secret_cap("https://other.example.com"));
+    let wrong_origin_err = priv_tool
+        .execute(
+            make_invocation(
+                5,
+                BROWSER_TOOL_ID,
+                json!({
+                    "action": "storage_state",
+                    "operation": "export",
+                    "path": "session.json"
+                }),
+                wrong_origin_caps,
+            ),
+            make_ctx(5),
+        )
+        .await
+        .expect_err("SecretUse bound to a different origin must fail closed");
+    assert!(matches!(wrong_origin_err, SdkError::CapabilityDenied(_)));
+    assert!(!private_dir.join("session.json").exists());
+
+    let nested_ws = workspace.join("nested-private");
+    fs::create_dir_all(&nested_ws).expect("mkdir");
+    let overlap_tool = BrowserTool::new(
+        BrowserToolConfig::new(&server.ws_url)
+            .with_workspace_root(&workspace)
+            .with_storage_state_dir(&nested_ws)
+            .with_policy(
+                BrowserSecurityPolicy::new()
+                    .with_allowed_origin("https://portal.example.com")
+                    .expect("origin"),
+            ),
+    );
+    overlap_tool
+        .execute(
+            make_invocation(
+                6,
+                BROWSER_TOOL_ID,
+                json!({ "action": "open", "url": "https://portal.example.com/account" }),
+                portal_export_caps.clone(),
+            ),
+            make_ctx(6),
+        )
+        .await
+        .expect("open");
+    let overlap_err = overlap_tool
+        .execute(
+            make_invocation(
+                7,
+                BROWSER_TOOL_ID,
+                json!({
+                    "action": "storage_state",
+                    "operation": "export",
+                    "path": "session.json"
+                }),
+                portal_export_caps,
+            ),
+            make_ctx(7),
+        )
+        .await
+        .expect_err("storage_state_dir inside workspace_root must fail closed");
+    assert!(matches!(overlap_err, SdkError::InvalidArgument(_)));
+    assert!(!nested_ws.join("session.json").exists());
+
+    drop(fs::remove_dir_all(&workspace));
+    drop(fs::remove_dir_all(&private_dir));
+}
+
+#[tokio::test]
+async fn storage_state_and_cookie_operations_use_live_frame_origin_and_host_only_cdp_cookies() {
+    let server = RichMockServer::start().await;
+    let tool = BrowserTool::new(
+        BrowserToolConfig::new(&server.ws_url).with_policy(
+            BrowserSecurityPolicy::new()
+                .with_allowed_origin("https://origin-a.example.com")
+                .expect("origin a")
+                .with_allowed_origin("https://origin-b.example.com")
+                .expect("origin b"),
+        ),
+    );
+    let dual_caps = vec![
+        nav_cap("https://origin-a.example.com"),
+        nav_cap("https://origin-b.example.com"),
+        process_cap(BROWSER_NAV_CAPABILITY_HANDLE),
+    ];
+
+    tool.execute(
+        make_invocation(
+            1,
+            BROWSER_TOOL_ID,
+            json!({ "action": "open", "url": "https://origin-a.example.com/start" }),
+            dual_caps.clone(),
+        ),
+        make_ctx(1),
+    )
+    .await
+    .expect("open origin A");
+
+    server.state.lock().expect("lock").override_frame_url =
+        Some("https://origin-b.example.com/profile".to_owned());
+    server.state.lock().expect("lock").local_storage.clear();
+
+    let imported = tool
+        .execute(
+            make_invocation(
+                2,
+                BROWSER_TOOL_ID,
+                json!({
+                    "action": "storage_state",
+                    "operation": "import",
+                    "storage_state": {
+                        "cookies": [{
+                            "name": "host_only_from_domain",
+                            "value": "secret-a",
+                            "domain": "origin-a.example.com",
+                            "secure": true,
+                            "http_only": true
+                        }, {
+                            "name": "fallback_cookie",
+                            "value": "secret-b",
+                            "secure": true,
+                            "http_only": true
+                        }],
+                        "origins": [{
+                            "origin": "https://origin-a.example.com",
+                            "local_storage": [{ "name": "a_secret", "value": "top-secret-a" }],
+                            "session_storage": []
+                        }, {
+                            "origin": "https://ORIGIN-B.EXAMPLE.COM:443/",
+                            "local_storage": [{ "name": "b_token", "value": "ok-b" }],
+                            "session_storage": []
+                        }]
+                    }
+                }),
+                dual_caps.clone(),
+            ),
+            make_ctx(2),
+        )
+        .await
+        .expect("import storage_state with live origin refresh");
+    assert_eq!(
+        imported.details_json["loaded_origins"],
+        json!(["https://ORIGIN-B.EXAMPLE.COM:443/"])
+    );
+    assert_eq!(
+        imported.details_json["skipped_origins"],
+        json!(["https://origin-a.example.com"])
+    );
+
+    {
+        let guard = server.state.lock().expect("lock");
+        assert_eq!(guard.last_set_cookies_wire.len(), 2);
+        for wire in &guard.last_set_cookies_wire {
+            assert!(
+                wire.get("domain").is_none(),
+                "CDP Network.setCookies must omit `domain` to create host-only cookies: {wire}"
+            );
+        }
+        assert_eq!(
+            guard.last_set_cookies_wire[0]["url"],
+            "https://origin-a.example.com/"
+        );
+        assert_eq!(
+            guard.last_set_cookies_wire[1]["url"],
+            "https://origin-b.example.com/profile"
+        );
+        let write_payload = guard
+            .last_write_storage_payload
+            .as_ref()
+            .expect("write storage payload");
+        assert_eq!(
+            write_payload["expected_origin"],
+            "https://origin-b.example.com"
+        );
+        assert_eq!(
+            guard.local_storage,
+            vec![json!({ "name": "b_token", "value": "ok-b" })]
+        );
+    }
+
+    server
+        .state
+        .lock()
+        .expect("lock")
+        .write_storage_origin_override = Some("https://origin-a.example.com".to_owned());
+    let mismatch_err = tool
+        .execute(
+            make_invocation(
+                3,
+                BROWSER_TOOL_ID,
+                json!({
+                    "action": "storage_state",
+                    "operation": "import",
+                    "storage_state": {
+                        "cookies": [],
+                        "origins": [{
+                            "origin": "https://origin-b.example.com",
+                            "local_storage": [{ "name": "leak", "value": "must-not-write" }],
+                            "session_storage": []
+                        }]
+                    }
+                }),
+                dual_caps.clone(),
+            ),
+            make_ctx(3),
+        )
+        .await
+        .expect_err("mid-call origin change during isolated storage write must fail closed");
+    assert!(
+        matches!(mismatch_err, SdkError::CapabilityDenied(_)),
+        "got {mismatch_err:?}"
+    );
+    server
+        .state
+        .lock()
+        .expect("lock")
+        .write_storage_origin_override = None;
+
+    server.state.lock().expect("lock").override_frame_url =
+        Some("https://origin-a.example.com/updated".to_owned());
+    tool.execute(
+        make_invocation(
+            4,
+            BROWSER_TOOL_ID,
+            json!({
+                "action": "cookies",
+                "operation": "set",
+                "cookies": [{
+                    "name": "live_fallback",
+                    "value": "v",
+                    "secure": true
+                }]
+            }),
+            dual_caps.clone(),
+        ),
+        make_ctx(4),
+    )
+    .await
+    .expect("set_cookies with live fallback");
+    assert_eq!(
+        server.state.lock().expect("lock").last_set_cookies_wire[0]["url"],
+        "https://origin-a.example.com/updated"
+    );
+
+    server.state.lock().expect("lock").override_frame_url =
+        Some("https://origin-b.example.com/cleared".to_owned());
+    tool.execute(
+        make_invocation(
+            5,
+            BROWSER_TOOL_ID,
+            json!({
+                "action": "cookies",
+                "operation": "clear",
+                "cookie_names": ["live_fallback"]
+            }),
+            dual_caps,
+        ),
+        make_ctx(5),
+    )
+    .await
+    .expect("clear_cookies with live url");
+    assert_eq!(
+        server
+            .state
+            .lock()
+            .expect("lock")
+            .last_delete_cookies_wire
+            .last()
+            .expect("delete cookie wire")["url"],
+        "https://origin-b.example.com/cleared"
+    );
+}
+
+#[tokio::test]
+async fn rich_selector_interactions_enforce_occlusion_hit_test_and_scroll_checks_origin_on_miss() {
+    let server = RichMockServer::start().await;
+    let tool = BrowserTool::new(
+        BrowserToolConfig::new(&server.ws_url).with_policy(
+            BrowserSecurityPolicy::new()
+                .with_allowed_origin("https://portal.example.com")
+                .expect("origin"),
+        ),
+    );
+    let caps = portal_caps();
+
+    tool.execute(
+        make_invocation(
+            1,
+            BROWSER_TOOL_ID,
+            json!({ "action": "open", "url": "https://portal.example.com/checkout" }),
+            caps.clone(),
+        ),
+        make_ctx(1),
+    )
+    .await
+    .expect("open");
+
+    server.state.lock().expect("lock").hit_test_blocker =
+        Some("<div class=\"modal-overlay\">".to_owned());
+    for (call_id, args) in [
+        (
+            2,
+            json!({ "action": "click", "selector": "role=button[name=\"Pay\"]" }),
+        ),
+        (
+            3,
+            json!({ "action": "fill", "selector": "css=input#card", "value": "4111" }),
+        ),
+        (4, json!({ "action": "hover", "selector": "text=Pay" })),
+        (
+            5,
+            json!({
+                "action": "drag",
+                "from_selector": "css=#drag-src",
+                "to_x": 300.0,
+                "to_y": 300.0
+            }),
+        ),
+    ] {
+        let err = tool
+            .execute(
+                make_invocation(call_id, BROWSER_TOOL_ID, args, caps.clone()),
+                make_ctx(call_id),
+            )
+            .await
+            .expect_err("occluded rich selector must fail closed");
+        assert!(
+            matches!(&err, SdkError::InvalidArgument(msg) if msg.contains("modal-overlay")),
+            "expected occlusion blocker error, got {err:?}"
+        );
+    }
+    assert!(
+        server.state.lock().expect("lock").mouse_events.is_empty(),
+        "no mouse events may be dispatched when rich-selector hit-test detects occlusion"
+    );
+    server.state.lock().expect("lock").hit_test_blocker = None;
+
+    // Simulate mid-call navigation to an unauthorized origin during locate_rich_selector:
+    // begin_page_access succeeds on portal.example.com, locate returns !found after navigation,
+    // and scroll must still call check_page_origin and close the unauthorized tab!
+    server
+        .state
+        .lock()
+        .expect("lock")
+        .switch_frame_url_on_locate = Some("https://evil.example.net/phish".to_owned());
+    let scroll_err = tool
+        .execute(
+            make_invocation(
+                6,
+                BROWSER_TOOL_ID,
+                json!({
+                    "action": "scroll",
+                    "selector": "#never-exists",
+                    "delta_y": 200.0
+                }),
+                caps.clone(),
+            ),
+            make_ctx(6),
+        )
+        .await
+        .expect_err(
+            "scroll after mid-call unauthorized navigation must fail closed on origin check",
+        );
+    assert!(
+        matches!(&scroll_err, SdkError::CapabilityDenied(msg) if msg.contains("RedirectOriginDenied")),
+        "expected RedirectOriginDenied instead of InvalidArgument, got {scroll_err:?}"
+    );
+    let tabs = tool
+        .execute(
+            make_invocation(7, BROWSER_TOOL_ID, json!({ "action": "tabs" }), caps),
+            make_ctx(7),
+        )
+        .await
+        .expect("list tabs");
+    assert_eq!(
+        tabs.details_json["managed_tabs"].as_array().map(Vec::len),
+        Some(0),
+        "unauthorized tab must be closed when scroll detects mid-call origin drift"
+    );
+}
+
+#[tokio::test]
+async fn evaluate_bounds_large_thrown_js_exception_strings() {
+    let server = RichMockServer::start().await;
+    let supervisor = Arc::new(tokio::sync::Mutex::new(BrowserSupervisor::new(
+        BrowserToolConfig::new(&server.ws_url).with_policy(
+            BrowserSecurityPolicy::new()
+                .with_allowed_origin("https://portal.example.com")
+                .expect("origin"),
+        ),
+    )));
+    let browser_tool = BrowserTool::from_supervisor(Arc::clone(&supervisor), &server.ws_url);
+    let eval_tool = BrowserEvaluateTool::new(Arc::clone(&supervisor)).with_max_result_bytes(128);
+
+    let eval_caps = vec![
+        nav_cap("https://portal.example.com"),
+        process_cap(BROWSER_EVAL_CAPABILITY_HANDLE),
+    ];
+    browser_tool
+        .execute(
+            make_invocation(
+                1,
+                BROWSER_TOOL_ID,
+                json!({ "action": "open", "url": "https://portal.example.com/app" }),
+                eval_caps.clone(),
+            ),
+            make_ctx(1),
+        )
+        .await
+        .expect("open");
+
+    server.state.lock().expect("lock").eval_exception_override = Some("E".repeat(2 * 1024 * 1024));
+    let tool_err = eval_tool
+        .execute(
+            make_invocation(
+                2,
+                BROWSER_EVALUATE_TOOL_ID,
+                json!({ "expression": "throw 'E'.repeat(2097152)" }),
+                eval_caps.clone(),
+            ),
+            make_ctx(2),
+        )
+        .await
+        .expect_err("thrown exception must return error");
+    let tool_msg = tool_err.to_string();
+    assert!(tool_msg.contains("exception truncated"));
+    assert!(
+        tool_msg.len() < 512,
+        "BrowserEvaluateTool exception error must be bounded; len={}",
+        tool_msg.len()
+    );
+
+    let sup_err = supervisor
+        .lock()
+        .await
+        .evaluate_js(None, "throw 'E'.repeat(2097152)", &eval_caps)
+        .await
+        .expect_err("direct evaluate_js exception must return error");
+    let sup_msg = sup_err.to_string();
+    assert!(sup_msg.contains("exception truncated"));
+    assert!(
+        sup_msg.len() <= MAX_EVAL_RESULT_BYTES + 256,
+        "direct evaluate_js exception error must respect MAX_EVAL_RESULT_BYTES; len={}",
+        sup_msg.len()
+    );
+}
+
+#[tokio::test]
+async fn aria_ref_wait_queries_live_node_attachment_and_trace_stop_fails_fast_when_inactive() {
+    let server = RichMockServer::start().await;
+    let tool = BrowserTool::new(
+        BrowserToolConfig::new(&server.ws_url).with_policy(
+            BrowserSecurityPolicy::new()
+                .with_allowed_origin("https://portal.example.com")
+                .expect("origin"),
+        ),
+    );
+    let caps = portal_caps();
+
+    tool.execute(
+        make_invocation(
+            1,
+            BROWSER_TOOL_ID,
+            json!({ "action": "open", "url": "https://portal.example.com/live" }),
+            caps.clone(),
+        ),
+        make_ctx(1),
+    )
+    .await
+    .expect("open");
+
+    let snap = tool
+        .execute(
+            make_invocation(
+                2,
+                BROWSER_TOOL_ID,
+                json!({ "action": "snapshot" }),
+                caps.clone(),
+            ),
+            make_ctx(2),
+        )
+        .await
+        .expect("snapshot");
+    let backend_id = snap.details_json["refs"]["e1"]["backend_node_id"]
+        .as_i64()
+        .expect("e1 backend_node_id");
+
+    tool.execute(
+        make_invocation(
+            3,
+            BROWSER_TOOL_ID,
+            json!({
+                "action": "wait_for_selector",
+                "selector": "e1",
+                "state": "attached",
+                "timeout_ms": 200
+            }),
+            caps.clone(),
+        ),
+        make_ctx(3),
+    )
+    .await
+    .expect("attached wait succeeds while node resolves and is connected");
+
+    server
+        .state
+        .lock()
+        .expect("lock")
+        .detached_backend_node_ids
+        .push(backend_id);
+    tool.execute(
+        make_invocation(
+            4,
+            BROWSER_TOOL_ID,
+            json!({
+                "action": "wait_for_selector",
+                "selector": "e1",
+                "state": "detached",
+                "timeout_ms": 200
+            }),
+            caps.clone(),
+        ),
+        make_ctx(4),
+    )
+    .await
+    .expect("detached wait must succeed when DOM.resolveNode reports node gone");
+
+    let attached_timeout = tool
+        .execute(
+            make_invocation(
+                5,
+                BROWSER_TOOL_ID,
+                json!({
+                    "action": "wait_for_selector",
+                    "selector": "e1",
+                    "state": "attached",
+                    "timeout_ms": 100
+                }),
+                caps.clone(),
+            ),
+            make_ctx(5),
+        )
+        .await
+        .expect_err("attached wait must time out when node is detached");
+    assert!(matches!(attached_timeout, SdkError::TimedOut(_)));
+
+    {
+        let mut guard = server.state.lock().expect("lock");
+        guard.detached_backend_node_ids.clear();
+        guard.disconnected_backend_node_ids.push(backend_id);
+    }
+    tool.execute(
+        make_invocation(
+            6,
+            BROWSER_TOOL_ID,
+            json!({
+                "action": "wait_for_selector",
+                "selector": "e1",
+                "state": "detached",
+                "timeout_ms": 200
+            }),
+            caps.clone(),
+        ),
+        make_ctx(6),
+    )
+    .await
+    .expect("detached wait must succeed when node.isConnected is false");
+
+    server.state.lock().expect("lock").commands.clear();
+    let started = tokio::time::Instant::now();
+    let inactive_err = tool
+        .execute(
+            make_invocation(7, BROWSER_TOOL_ID, json!({ "action": "trace_stop" }), caps),
+            make_ctx(7),
+        )
+        .await
+        .expect_err("trace_stop without active trace must fail");
+    assert!(matches!(inactive_err, SdkError::InvalidArgument(_)));
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "inactive trace_stop must fail fast without waiting for trace timeout; elapsed={:?}",
+        started.elapsed()
+    );
+    let sent_tracing_end = server
+        .state
+        .lock()
+        .expect("lock")
+        .commands
+        .iter()
+        .any(|(method, _)| method == "Tracing.end");
+    assert!(
+        !sent_tracing_end,
+        "inactive trace_stop must not issue Tracing.end"
+    );
 }
