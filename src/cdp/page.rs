@@ -249,19 +249,32 @@ impl CdpClient {
     }
 
     /// `Page.captureScreenshot` -> returns base64-encoded image string.
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "`params` is the JSON object literal built in this function"
-    )]
     pub async fn page_capture_screenshot(
         &self,
         session_id: Option<&str>,
         format: &str,
         clip: Option<ViewportClip>,
     ) -> Result<String, BrowserError> {
+        self.page_capture_screenshot_with_options(session_id, format, clip, false, None)
+            .await
+    }
+
+    /// `Page.captureScreenshot` with optional full-page (`captureBeyondViewport`) and quality controls.
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "`params` is the JSON object literal built in this function"
+    )]
+    pub async fn page_capture_screenshot_with_options(
+        &self,
+        session_id: Option<&str>,
+        format: &str,
+        clip: Option<ViewportClip>,
+        capture_beyond_viewport: bool,
+        quality: Option<u8>,
+    ) -> Result<String, BrowserError> {
         let mut params = json!({
             "format": format,
-            "captureBeyondViewport": false,
+            "captureBeyondViewport": capture_beyond_viewport,
         });
         if let Some(clip) = clip {
             params["clip"] = json!({
@@ -271,6 +284,11 @@ impl CdpClient {
                 "height": clip.height,
                 "scale": clip.scale,
             });
+        }
+        if let Some(qual) = quality {
+            if format != "png" {
+                params["quality"] = json!(qual.min(100));
+            }
         }
 
         let res = self

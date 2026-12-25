@@ -8,10 +8,15 @@ use tokio::sync::broadcast::{Receiver, error::TryRecvError};
 
 use crate::{
     aria::AriaRefTarget,
-    browser::{config::BrowserMode, request_guard::RequestGuard, viewport::BrowserViewport},
+    aria_diff::AriaSnapshotBaseline,
+    browser::{
+        config::BrowserMode, request_guard::RequestGuard, tab_telemetry::TabTelemetry,
+        viewport::BrowserViewport,
+    },
     cdp::{CdpClient, CdpEvent, main_frame_navigation_url},
     error::BrowserError,
     policy::{BrowserSecurityPolicy, NormalizedOrigin},
+    screenshot::ScreenshotDiffTracker,
 };
 
 /// Default tab name matching upstream `DEFAULT_TAB_NAME = "main"`.
@@ -47,6 +52,12 @@ pub(super) struct ManagedTab {
     pub(super) mode: BrowserMode,
     pub(super) viewport: BrowserViewport,
     pub(super) aria_refs: BTreeMap<String, AriaRefTarget>,
+    /// Revisioned ARIA snapshot baselines for compact diffing.
+    pub(super) snapshot_baselines: BTreeMap<String, AriaSnapshotBaseline>,
+    /// Bounded screenshot diff tracker for this tab.
+    pub(super) screenshot_diff: ScreenshotDiffTracker,
+    /// Per-tab background CDP telemetry (console, network, downloads, dialogs, tracing).
+    pub(super) telemetry: TabTelemetry,
     /// Checks the requests of the page before they are sent.
     pub(super) requests: RequestGuard,
 }

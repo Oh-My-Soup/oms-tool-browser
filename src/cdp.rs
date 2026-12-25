@@ -11,6 +11,7 @@
 
 mod client;
 mod document;
+mod extensions;
 mod input;
 mod interception;
 mod page;

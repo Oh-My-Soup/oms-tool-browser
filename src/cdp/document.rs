@@ -161,6 +161,150 @@ impl CdpClient {
             })
     }
 
+    /// Resolve the document root node inside the `oms-tool-browser` isolated world and run a
+    /// static `functionDeclaration` with structured JSON arguments (never touches `Runtime.evaluate`).
+    pub(crate) async fn call_in_isolated_world(
+        &self,
+        session_id: Option<&str>,
+        function_declaration: &str,
+        args: Vec<Value>,
+        return_by_value: bool,
+    ) -> Result<Value, BrowserError> {
+        let frame_id = self.page_main_frame_id(session_id).await?;
+        let world = self
+            .send_command(
+                "Page.createIsolatedWorld",
+                json!({ "frameId": frame_id, "worldName": "oms-tool-browser" }),
+                session_id,
+            )
+            .await?;
+        let doc = self
+            .send_command("DOM.getDocument", json!({ "depth": 0 }), session_id)
+            .await?;
+        let mut resolve_params = serde_json::Map::new();
+        if let Some(backend_id) = doc.pointer("/root/backendNodeId").and_then(Value::as_i64) {
+            resolve_params.insert("backendNodeId".to_owned(), json!(backend_id));
+        } else if let Some(node_id) = doc.pointer("/root/nodeId").and_then(Value::as_i64) {
+            resolve_params.insert("nodeId".to_owned(), json!(node_id));
+        }
+        if let Some(ctx_id) = world.get("executionContextId") {
+            resolve_params.insert("executionContextId".to_owned(), ctx_id.clone());
+        }
+        let node = self
+            .send_command("DOM.resolveNode", Value::Object(resolve_params), session_id)
+            .await?;
+        let object_id = node
+            .pointer("/object/objectId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| BrowserError::CdpProtocol {
+                code: None,
+                message: "DOM.resolveNode did not return an isolated-world document objectId"
+                    .to_owned(),
+            })?;
+        self.call_function_on_object(
+            session_id,
+            object_id,
+            function_declaration,
+            args,
+            return_by_value,
+        )
+        .await
+    }
+
+    /// Run a static `functionDeclaration` on an already-resolved CDP `objectId`.
+    pub(crate) async fn call_function_on_object(
+        &self,
+        session_id: Option<&str>,
+        object_id: &str,
+        function_declaration: &str,
+        args: Vec<Value>,
+        return_by_value: bool,
+    ) -> Result<Value, BrowserError> {
+        let wire_args: Vec<Value> = args
+            .into_iter()
+            .map(|val| json!({ "value": val }))
+            .collect();
+        self.send_command(
+            "Runtime.callFunctionOn",
+            json!({
+                "objectId": object_id,
+                "functionDeclaration": function_declaration,
+                "arguments": wire_args,
+                "returnByValue": return_by_value,
+                "awaitPromise": true,
+                "silent": true,
+            }),
+            session_id,
+        )
+        .await
+    }
+
+    /// Resolve a `backendNodeId` inside the isolated world and invoke `function_declaration` on it.
+    pub(crate) async fn call_function_on_backend_node(
+        &self,
+        session_id: Option<&str>,
+        backend_node_id: i64,
+        function_declaration: &str,
+        args: Vec<Value>,
+        return_by_value: bool,
+    ) -> Result<Value, BrowserError> {
+        let frame_id = self.page_main_frame_id(session_id).await?;
+        let world = self
+            .send_command(
+                "Page.createIsolatedWorld",
+                json!({ "frameId": frame_id, "worldName": "oms-tool-browser" }),
+                session_id,
+            )
+            .await?;
+        let node = self
+            .send_command(
+                "DOM.resolveNode",
+                json!({
+                    "backendNodeId": backend_node_id,
+                    "executionContextId": world.get("executionContextId"),
+                }),
+                session_id,
+            )
+            .await?;
+        let object_id = node
+            .pointer("/object/objectId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| BrowserError::CdpProtocol {
+                code: None,
+                message: "DOM.resolveNode did not return an objectId".to_owned(),
+            })?;
+        self.call_function_on_object(
+            session_id,
+            object_id,
+            function_declaration,
+            args,
+            return_by_value,
+        )
+        .await
+    }
+
+    /// `DOM.setFileInputFiles` attaching workspace-confined local files to an `<input type="file">`.
+    pub async fn dom_set_file_input_files(
+        &self,
+        session_id: Option<&str>,
+        backend_node_id: Option<i64>,
+        object_id: Option<&str>,
+        files: &[String],
+    ) -> Result<(), BrowserError> {
+        let mut params = serde_json::Map::new();
+        params.insert("files".to_owned(), json!(files));
+        if let Some(bid) = backend_node_id {
+            params.insert("backendNodeId".to_owned(), json!(bid));
+        }
+        if let Some(oid) = object_id {
+            params.insert("objectId".to_owned(), json!(oid));
+        }
+        let _ = self
+            .send_command("DOM.setFileInputFiles", Value::Object(params), session_id)
+            .await?;
+        Ok(())
+    }
+
     /// `DOM.getContentQuads` by `backendNodeId` -> the box of each piece of the element that has a
     /// size. A link has one piece for each line that it is on.
     pub(crate) async fn dom_get_content_quads(

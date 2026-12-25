@@ -1,6 +1,7 @@
 //! Fail-closed SSRF defense, `NetworkConnect` origin authorization, mid-navigation
 //! redirect reauthorization (RFC-0001 v5 §4.3, `B5`), and `BrowserEval` capability gating.
 
+mod actions;
 mod subresource;
 
 use std::{
@@ -8,87 +9,18 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
 };
 
-use oms_contracts::{
-    ApprovalSeverity, CapabilitySpec, NetworkProtocol, RedirectPolicy, SchedulingClass,
-};
+use oms_contracts::{CapabilitySpec, NetworkProtocol, RedirectPolicy};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-pub use self::subresource::SubresourceRule;
+pub use self::{
+    actions::{
+        BROWSER_EVAL_CAPABILITY_HANDLE, BROWSER_NAV_CAPABILITY_HANDLE, BrowserActionAuthority,
+        BrowserActionKind, BrowserCapability, classify_browser_action,
+    },
+    subresource::SubresourceRule,
+};
 use crate::error::BrowserError;
-
-/// Opaque resource handle required in `CapabilitySpec::ProcessSpawn` to unlock `evaluate`.
-pub const BROWSER_EVAL_CAPABILITY_HANDLE: &str = "browser-eval";
-
-/// Opaque resource handle representing standard browser navigation/interaction (`open`, `navigate`, `snapshot`, `click`, etc.).
-pub const BROWSER_NAV_CAPABILITY_HANDLE: &str = "browser-navigate";
-
-/// High-level browser action discriminator used for scheduling and approval classification.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BrowserActionKind {
-    Open,
-    Navigate,
-    Snapshot,
-    Click,
-    Type,
-    Fill,
-    Press,
-    Evaluate,
-    Screenshot,
-    Tabs,
-    Mode,
-    Close,
-}
-
-/// Authority classification for a single browser action (RFC-0001 §4.3, R6).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BrowserActionAuthority {
-    pub scheduling_class: SchedulingClass,
-    pub approval_severity: ApprovalSeverity,
-    pub requires_browser_eval: bool,
-}
-
-/// Classify a [`BrowserActionKind`] into its OMS [`SchedulingClass`], [`ApprovalSeverity`],
-/// and whether it requires explicit `BrowserEval` authorization.
-pub fn classify_browser_action(action: BrowserActionKind) -> BrowserActionAuthority {
-    match action {
-        BrowserActionKind::Snapshot | BrowserActionKind::Screenshot | BrowserActionKind::Tabs => {
-            BrowserActionAuthority {
-                scheduling_class: SchedulingClass::Read,
-                approval_severity: ApprovalSeverity::Low,
-                requires_browser_eval: false,
-            }
-        }
-        BrowserActionKind::Open
-        | BrowserActionKind::Navigate
-        | BrowserActionKind::Click
-        | BrowserActionKind::Type
-        | BrowserActionKind::Fill
-        | BrowserActionKind::Press
-        | BrowserActionKind::Mode
-        | BrowserActionKind::Close => BrowserActionAuthority {
-            scheduling_class: SchedulingClass::Write,
-            approval_severity: ApprovalSeverity::Medium,
-            requires_browser_eval: false,
-        },
-        BrowserActionKind::Evaluate => BrowserActionAuthority {
-            scheduling_class: SchedulingClass::Exec,
-            approval_severity: ApprovalSeverity::High,
-            requires_browser_eval: true,
-        },
-    }
-}
-
-/// Explicit browser capability flags for in-process callers and policy evaluation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BrowserCapability {
-    /// Read/navigation/DOM-interaction without arbitrary page script evaluation.
-    BrowserNavigate,
-    /// Arbitrary page JavaScript evaluation (`Runtime.evaluate`), gated behind `SchedulingClass::Exec` + `ApprovalSeverity::High`.
-    BrowserEval,
-}
 
 /// Validated, normalized `<scheme>://<host>[:<non-default-port>]` origin.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

@@ -1,20 +1,25 @@
 //! `oms-tool-browser` — Standalone confined Protobuf stdio RPC server binary
-//! (RFC-0001 v5 §4.2, §4.3, §4.4 Slot 3, §7 Phase 3, B5).
+//! (RFC-0001 v5 §4.2, §4.3, §4.4 Slot 3, §7 Phase 3, B5, `[P1-15]`).
 
 #![forbid(unsafe_code)]
 #![expect(clippy::print_stderr, reason = "command line output")]
 
-use std::{env, process::ExitCode};
+use std::{env, path::PathBuf, process::ExitCode};
 
 use oms_contracts::ConnectionEpoch;
 use oms_sdk::{parse_connection_epoch, run_stdio_server};
 use oms_tool_browser::{
-    BrowserMode, BrowserSecurityPolicy, BrowserToolConfig, SubresourceRule, serve_tool_stdio,
+    BrowserMode, BrowserSecurityPolicy, BrowserToolConfig, OMS_BROWSER_CDP_URL_ENV,
+    SubresourceRule, serve_tool_stdio,
 };
 
 struct CliOptions {
     connection_epoch: ConnectionEpoch,
     cdp_ws_url: Option<String>,
+    auto_launch: Option<bool>,
+    chrome_path: Option<PathBuf>,
+    workspace_root: Option<PathBuf>,
+    download_dir: Option<PathBuf>,
     mode: BrowserMode,
     allowed_origins: Vec<String>,
     subresource_rule: SubresourceRule,
@@ -29,6 +34,10 @@ where
     let mut iter = args.into_iter().skip(1);
     let mut connection_epoch = ConnectionEpoch::initial();
     let mut cdp_ws_url = None;
+    let mut auto_launch = None;
+    let mut chrome_path = None;
+    let mut workspace_root = None;
+    let mut download_dir = None;
     let mut mode = BrowserMode::Headless;
     let mut allowed_origins = Vec::new();
     let mut subresource_rule = SubresourceRule::default();
@@ -50,6 +59,31 @@ where
             cdp_ws_url = Some(val);
         } else if let Some(val) = arg.strip_prefix("--cdp-ws-url=") {
             cdp_ws_url = Some(val.to_owned());
+        } else if arg == "--auto-launch" {
+            auto_launch = Some(true);
+        } else if arg == "--no-auto-launch" {
+            auto_launch = Some(false);
+        } else if arg == "--chrome-path" {
+            let val = iter
+                .next()
+                .ok_or_else(|| "missing value for --chrome-path".to_owned())?;
+            chrome_path = Some(PathBuf::from(val));
+        } else if let Some(val) = arg.strip_prefix("--chrome-path=") {
+            chrome_path = Some(PathBuf::from(val));
+        } else if arg == "--workspace-root" {
+            let val = iter
+                .next()
+                .ok_or_else(|| "missing value for --workspace-root".to_owned())?;
+            workspace_root = Some(PathBuf::from(val));
+        } else if let Some(val) = arg.strip_prefix("--workspace-root=") {
+            workspace_root = Some(PathBuf::from(val));
+        } else if arg == "--download-dir" {
+            let val = iter
+                .next()
+                .ok_or_else(|| "missing value for --download-dir".to_owned())?;
+            download_dir = Some(PathBuf::from(val));
+        } else if let Some(val) = arg.strip_prefix("--download-dir=") {
+            download_dir = Some(PathBuf::from(val));
         } else if arg == "--allow-origin" {
             let val = iter
                 .next()
@@ -86,6 +120,10 @@ where
     Ok(CliOptions {
         connection_epoch,
         cdp_ws_url,
+        auto_launch,
+        chrome_path,
+        workspace_root,
+        download_dir,
         mode,
         allowed_origins,
         subresource_rule,
@@ -116,11 +154,24 @@ fn main() -> ExitCode {
         }
     }
 
-    let mut config = BrowserToolConfig::default()
-        .with_mode(opts.mode)
-        .with_policy(policy);
-    if let Some(ws) = opts.cdp_ws_url {
-        config.cdp_ws_url = ws;
+    let env_cdp_url = env::var(OMS_BROWSER_CDP_URL_ENV)
+        .ok()
+        .filter(|val| !val.trim().is_empty());
+    let mut config = match (opts.cdp_ws_url.or(env_cdp_url), opts.auto_launch) {
+        (Some(ws), Some(auto)) => BrowserToolConfig::new(ws).with_auto_launch(auto),
+        (Some(ws), None) => BrowserToolConfig::new(ws),
+        (None, Some(false)) => BrowserToolConfig::default().with_auto_launch(false),
+        (None, Some(true) | None) => BrowserToolConfig::managed(),
+    };
+    config = config.with_mode(opts.mode).with_policy(policy);
+    if let Some(chrome) = opts.chrome_path {
+        config.launch_config = config.launch_config.with_executable_path(chrome);
+    }
+    if let Some(root) = opts.workspace_root {
+        config = config.with_workspace_root(root);
+    }
+    if let Some(dir) = opts.download_dir {
+        config = config.with_download_dir(dir);
     }
     if let Some(ms) = opts.timeout_ms {
         config = config.with_command_timeout_ms(ms);
@@ -147,12 +198,17 @@ mod tests {
         assert_eq!(defaults.mode, BrowserMode::Headless);
         assert!(!defaults.allow_eval);
         assert_eq!(defaults.subresource_rule, SubresourceRule::GrantedOrigins);
+        assert_eq!(defaults.auto_launch, None);
 
         let configured = parse_cli_args(args(&[
             "oms-tool-browser",
             "--connection-epoch=4",
             "--cdp-ws-url",
             "ws://127.0.0.1:9333/devtools/browser",
+            "--auto-launch",
+            "--chrome-path=/usr/bin/chromium",
+            "--workspace-root=/tmp/work",
+            "--download-dir=/tmp/dl",
             "--visible",
             "--allow-origin",
             "https://example.com",
@@ -166,6 +222,13 @@ mod tests {
             configured.cdp_ws_url.as_deref(),
             Some("ws://127.0.0.1:9333/devtools/browser")
         );
+        assert_eq!(configured.auto_launch, Some(true));
+        assert_eq!(
+            configured.chrome_path,
+            Some(PathBuf::from("/usr/bin/chromium"))
+        );
+        assert_eq!(configured.workspace_root, Some(PathBuf::from("/tmp/work")));
+        assert_eq!(configured.download_dir, Some(PathBuf::from("/tmp/dl")));
         assert_eq!(configured.mode, BrowserMode::Visible);
         assert_eq!(configured.allowed_origins, vec!["https://example.com"]);
         assert_eq!(configured.subresource_rule, SubresourceRule::PublicOrigins);
