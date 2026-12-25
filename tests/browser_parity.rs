@@ -25,12 +25,12 @@ use oms_sdk::{
 };
 use oms_tool_browser::{
     BROWSER_EVAL_CAPABILITY_HANDLE, BROWSER_EVALUATE_TOOL_ID, BROWSER_NAV_CAPABILITY_HANDLE,
-    BROWSER_STORAGE_STATE_EXPORT_OPERATION, BROWSER_STORAGE_STATE_SECRET_HANDLE, BROWSER_TOOL_ID,
-    BrowserActionKind, BrowserEvaluateTool, BrowserMode, BrowserSecurityPolicy, BrowserSupervisor,
-    BrowserTool, BrowserToolConfig, MAX_EVAL_EXPRESSION_BYTES, MAX_EVAL_RESULT_BYTES,
-    MAX_STORAGE_STATE_FILE_BYTES, MAX_STORAGE_VALUE_BYTES, ManagedBrowserLaunchConfig,
-    ManagedBrowserLauncher, NormalizedOrigin, REDACTED_VALUE, SubresourceRule,
-    canonicalize_confinement_root, classify_browser_action,
+    BROWSER_STORAGE_STATE_EXPORT_OPERATION, BROWSER_STORAGE_STATE_IMPORT_OPERATION,
+    BROWSER_STORAGE_STATE_SECRET_HANDLE, BROWSER_TOOL_ID, BrowserActionKind, BrowserEvaluateTool,
+    BrowserMode, BrowserSecurityPolicy, BrowserSupervisor, BrowserTool, BrowserToolConfig,
+    MAX_EVAL_EXPRESSION_BYTES, MAX_EVAL_RESULT_BYTES, MAX_STORAGE_STATE_FILE_BYTES,
+    MAX_STORAGE_VALUE_BYTES, ManagedBrowserLaunchConfig, ManagedBrowserLauncher, NormalizedOrigin,
+    REDACTED_VALUE, SubresourceRule, canonicalize_confinement_root, classify_browser_action,
 };
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -85,6 +85,15 @@ fn storage_state_secret_cap(origin: &str) -> CapabilitySpec {
             .expect("valid secret handle"),
         destination_origin: origin.to_owned(),
         operation: BROWSER_STORAGE_STATE_EXPORT_OPERATION.to_owned(),
+    }
+}
+
+fn storage_state_import_secret_cap(origin: &str) -> CapabilitySpec {
+    CapabilitySpec::SecretUse {
+        secret_handle: SecretHandleId::new(BROWSER_STORAGE_STATE_SECRET_HANDLE)
+            .expect("valid secret handle"),
+        destination_origin: origin.to_owned(),
+        operation: BROWSER_STORAGE_STATE_IMPORT_OPERATION.to_owned(),
     }
 }
 
@@ -1563,6 +1572,10 @@ async fn console_network_har_cookies_storage_downloads_dialogs_emulation_tracing
         assert_eq!(mode, 0o600);
     }
 
+    let mut import_caps = caps.clone();
+    import_caps.push(storage_state_import_secret_cap(
+        "https://portal.example.com",
+    ));
     let import_state = tool
         .execute(
             make_invocation(
@@ -1574,7 +1587,7 @@ async fn console_network_har_cookies_storage_downloads_dialogs_emulation_tracing
                     "path": "exports/state.json",
                     "clear": true
                 }),
-                caps.clone(),
+                import_caps,
             ),
             make_ctx(9),
         )
@@ -2100,6 +2113,10 @@ async fn cookies_and_storage_state_reject_include_values_and_enforce_policy_and_
     }
 
     // 3. Oversized inline storage_state value fails closed without leaking secret value.
+    let mut portal_import_caps = caps.clone();
+    portal_import_caps.push(storage_state_import_secret_cap(
+        "https://portal.example.com",
+    ));
     let oversized_value = format!("TOPSECRET-{}", "z".repeat(MAX_STORAGE_VALUE_BYTES));
     let oversized_inline = tool
         .execute(
@@ -2118,7 +2135,7 @@ async fn cookies_and_storage_state_reject_include_values_and_enforce_policy_and_
                         }]
                     }
                 }),
-                caps.clone(),
+                portal_import_caps.clone(),
             ),
             make_ctx(7),
         )
@@ -2141,7 +2158,7 @@ async fn cookies_and_storage_state_reject_include_values_and_enforce_policy_and_
                     "operation": "import",
                     "path": "exports/huge-state.json"
                 }),
-                caps,
+                portal_import_caps,
             ),
             make_ctx(8),
         )
@@ -2588,6 +2605,14 @@ async fn storage_state_and_cookie_operations_use_live_frame_origin_and_host_only
         Some("https://origin-b.example.com/profile".to_owned());
     server.state.lock().expect("lock").local_storage.clear();
 
+    let mut dual_import_caps = dual_caps.clone();
+    dual_import_caps.push(storage_state_import_secret_cap(
+        "https://origin-a.example.com",
+    ));
+    dual_import_caps.push(storage_state_import_secret_cap(
+        "https://origin-b.example.com",
+    ));
+
     let imported = tool
         .execute(
             make_invocation(
@@ -2620,7 +2645,7 @@ async fn storage_state_and_cookie_operations_use_live_frame_origin_and_host_only
                         }]
                     }
                 }),
-                dual_caps.clone(),
+                dual_import_caps.clone(),
             ),
             make_ctx(2),
         )
@@ -2688,7 +2713,7 @@ async fn storage_state_and_cookie_operations_use_live_frame_origin_and_host_only
                         }]
                     }
                 }),
-                dual_caps.clone(),
+                dual_import_caps,
             ),
             make_ctx(3),
         )
@@ -3358,4 +3383,477 @@ async fn storage_state_export_and_get_cookies_scope_to_main_origin_skip_opaque_a
 
     drop(fs::remove_dir_all(&workspace));
     drop(fs::remove_dir_all(&private_dir));
+}
+
+#[tokio::test]
+async fn storage_state_import_requires_secret_use_grant_before_reading_disk_or_cdp() {
+    let server = RichMockServer::start().await;
+    let workspace = make_temp_dir("import-secret-ws");
+    let private_dir = make_temp_dir("import-secret-priv");
+    let bundle_path = private_dir.join("admin.json");
+    fs::write(
+        &bundle_path,
+        serde_json::to_vec_pretty(&json!({
+            "cookies": [{
+                "name": "admin_sid",
+                "value": "raw-admin-cookie-secret",
+                "url": "https://portal.example.com/",
+                "secure": true,
+                "http_only": true
+            }],
+            "origins": [{
+                "origin": "https://portal.example.com",
+                "local_storage": [{ "name": "token", "value": "raw-admin-ls-secret" }],
+                "session_storage": []
+            }]
+        }))
+        .expect("serialize bundle"),
+    )
+    .expect("write bundle");
+
+    let tool = BrowserTool::new(
+        BrowserToolConfig::new(&server.ws_url)
+            .with_workspace_root(&workspace)
+            .with_storage_state_dir(&private_dir)
+            .with_policy(
+                BrowserSecurityPolicy::new()
+                    .with_allowed_origin("https://portal.example.com")
+                    .expect("origin")
+                    .with_allowed_origin("https://other.example.com")
+                    .expect("other"),
+            ),
+    );
+    let nav_only = portal_caps();
+    tool.execute(
+        make_invocation(
+            1,
+            BROWSER_TOOL_ID,
+            json!({ "action": "open", "url": "https://portal.example.com/account" }),
+            nav_only.clone(),
+        ),
+        make_ctx(1),
+    )
+    .await
+    .expect("open");
+
+    let required = tool
+        .invocation_capabilities(&json!({
+            "action": "storage_state",
+            "operation": "import",
+            "path": "admin.json"
+        }))
+        .expect("invocation capabilities");
+    assert!(
+        required.contains(&storage_state_import_secret_cap(
+            "https://portal.example.com"
+        )),
+        "expected origin-bound import SecretUse in {required:?}"
+    );
+
+    let before_cmds = server.state.lock().expect("lock").commands.len();
+    let denied_nav_only = tool
+        .execute(
+            make_invocation(
+                2,
+                BROWSER_TOOL_ID,
+                json!({
+                    "action": "storage_state",
+                    "operation": "import",
+                    "path": "admin.json"
+                }),
+                nav_only.clone(),
+            ),
+            make_ctx(2),
+        )
+        .await
+        .expect_err("import without SecretUse must fail closed");
+    assert!(
+        matches!(&denied_nav_only, SdkError::CapabilityDenied(msg) if msg.contains("StorageStateCapabilityDenied")),
+        "got {denied_nav_only:?}"
+    );
+    assert_eq!(
+        server.state.lock().expect("lock").commands.len(),
+        before_cmds,
+        "denied storage_state import must fail before touching CDP"
+    );
+
+    // Pre-flight check must also fire before attempting to read a nonexistent private file path.
+    let denied_missing_path = tool
+        .execute(
+            make_invocation(
+                3,
+                BROWSER_TOOL_ID,
+                json!({
+                    "action": "storage_state",
+                    "operation": "import",
+                    "path": "does-not-exist.json"
+                }),
+                nav_only.clone(),
+            ),
+            make_ctx(3),
+        )
+        .await
+        .expect_err("unauthorized import must fail closed before file read");
+    assert!(
+        matches!(&denied_missing_path, SdkError::CapabilityDenied(msg) if msg.contains("StorageStateCapabilityDenied")),
+        "got {denied_missing_path:?}"
+    );
+
+    // Holding only `storage_state_export` must NOT authorize `storage_state_import`.
+    let mut export_only_caps = nav_only.clone();
+    export_only_caps.push(storage_state_secret_cap("https://portal.example.com"));
+    let denied_export_cap = tool
+        .execute(
+            make_invocation(
+                4,
+                BROWSER_TOOL_ID,
+                json!({
+                    "action": "storage_state",
+                    "operation": "import",
+                    "path": "admin.json"
+                }),
+                export_only_caps,
+            ),
+            make_ctx(4),
+        )
+        .await
+        .expect_err("export SecretUse must not authorize import");
+    assert!(
+        matches!(&denied_export_cap, SdkError::CapabilityDenied(msg) if msg.contains("StorageStateCapabilityDenied")),
+        "got {denied_export_cap:?}"
+    );
+
+    // Holding `storage_state_import` for a different origin must fail closed.
+    let mut wrong_origin_caps = nav_only.clone();
+    wrong_origin_caps.push(storage_state_import_secret_cap("https://other.example.com"));
+    let denied_wrong_origin = tool
+        .execute(
+            make_invocation(
+                5,
+                BROWSER_TOOL_ID,
+                json!({
+                    "action": "storage_state",
+                    "operation": "import",
+                    "path": "admin.json"
+                }),
+                wrong_origin_caps,
+            ),
+            make_ctx(5),
+        )
+        .await
+        .expect_err("wrong-origin import SecretUse must fail closed");
+    assert!(
+        matches!(&denied_wrong_origin, SdkError::CapabilityDenied(msg) if msg.contains("StorageStateCapabilityDenied")),
+        "got {denied_wrong_origin:?}"
+    );
+
+    // Matching origin-bound `storage_state_import` SecretUse succeeds.
+    let mut import_caps = nav_only;
+    import_caps.push(storage_state_import_secret_cap(
+        "https://portal.example.com",
+    ));
+    let ok = tool
+        .execute(
+            make_invocation(
+                6,
+                BROWSER_TOOL_ID,
+                json!({
+                    "action": "storage_state",
+                    "operation": "import",
+                    "path": "admin.json"
+                }),
+                import_caps,
+            ),
+            make_ctx(6),
+        )
+        .await
+        .expect("origin-bound storage_state import with SecretUse must succeed");
+    assert_eq!(ok.details_json["cookies_imported"], 1);
+
+    drop(fs::remove_dir_all(&workspace));
+    drop(fs::remove_dir_all(&private_dir));
+}
+
+#[tokio::test]
+async fn open_tab_confines_downloads_by_default_and_denies_when_unconfigured() {
+    let server = RichMockServer::start().await;
+    let dl_dir = make_temp_dir("default-dl-confined");
+    let canonical_dl = canonicalize_confinement_root(&dl_dir).expect("canonical dl_dir");
+
+    // 1. Configured `download_dir` immediately invokes `Browser.setDownloadBehavior(allow, dir)`
+    //    before any navigation or click can trigger an unconfined download.
+    let confined_tool = BrowserTool::new(
+        BrowserToolConfig::new(&server.ws_url)
+            .with_mode(BrowserMode::Visible)
+            .with_download_dir(&dl_dir)
+            .with_policy(
+                BrowserSecurityPolicy::new()
+                    .with_allowed_origin("https://portal.example.com")
+                    .expect("origin"),
+            ),
+    );
+    confined_tool
+        .execute(
+            make_invocation(
+                1,
+                BROWSER_TOOL_ID,
+                json!({ "action": "open", "url": "https://portal.example.com/files" }),
+                portal_caps(),
+            ),
+            make_ctx(1),
+        )
+        .await
+        .expect("open with download_dir");
+
+    {
+        let guard = server.state.lock().expect("lock");
+        let dl_pos = guard
+            .commands
+            .iter()
+            .position(|(method, _)| method == "Browser.setDownloadBehavior")
+            .expect("open_tab must invoke Browser.setDownloadBehavior");
+        let nav_pos = guard
+            .commands
+            .iter()
+            .position(|(method, _)| method == "Page.navigate")
+            .expect("open_tab must navigate");
+        assert!(
+            dl_pos < nav_pos,
+            "Browser.setDownloadBehavior must run BEFORE Page.navigate"
+        );
+        let (_, params) = &guard.commands[dl_pos];
+        assert_eq!(params["behavior"], "allow");
+        assert_eq!(params["eventsEnabled"], true);
+        assert_eq!(params["downloadPath"], canonical_dl.display().to_string());
+    }
+
+    // 2. Without `download_dir`, `open_tab` fails closed with `behavior = "deny"`.
+    server.state.lock().expect("lock").commands.clear();
+    let denied_dl_tool = BrowserTool::new(
+        BrowserToolConfig::new(&server.ws_url)
+            .with_mode(BrowserMode::Visible)
+            .with_policy(
+                BrowserSecurityPolicy::new()
+                    .with_allowed_origin("https://portal.example.com")
+                    .expect("origin"),
+            ),
+    );
+    denied_dl_tool
+        .execute(
+            make_invocation(
+                2,
+                BROWSER_TOOL_ID,
+                json!({ "action": "open", "url": "https://portal.example.com/files" }),
+                portal_caps(),
+            ),
+            make_ctx(2),
+        )
+        .await
+        .expect("open without download_dir");
+
+    {
+        let guard = server.state.lock().expect("lock");
+        let (_, params) = guard
+            .commands
+            .iter()
+            .find(|(method, _)| method == "Browser.setDownloadBehavior")
+            .expect("open_tab without download_dir must still invoke Browser.setDownloadBehavior");
+        assert_eq!(params["behavior"], "deny");
+        assert_eq!(params["eventsEnabled"], true);
+        assert!(params.get("downloadPath").is_none());
+    }
+
+    // 3. Configured `download_dir` that does not exist yet still succeeds on `open_tab` and fails
+    // closed with `behavior = "deny"` (never falling back to OS `~/Downloads`).
+    server.state.lock().expect("lock").commands.clear();
+    let missing_dl_dir = dl_dir.join("not-created-yet");
+    let missing_dl_tool = BrowserTool::new(
+        BrowserToolConfig::new(&server.ws_url)
+            .with_mode(BrowserMode::Visible)
+            .with_download_dir(&missing_dl_dir)
+            .with_policy(
+                BrowserSecurityPolicy::new()
+                    .with_allowed_origin("https://portal.example.com")
+                    .expect("origin"),
+            ),
+    );
+    missing_dl_tool
+        .execute(
+            make_invocation(
+                3,
+                BROWSER_TOOL_ID,
+                json!({ "action": "open", "url": "https://portal.example.com/files" }),
+                portal_caps(),
+            ),
+            make_ctx(3),
+        )
+        .await
+        .expect("open with not-yet-created download_dir should succeed with downloads denied");
+
+    {
+        let guard = server.state.lock().expect("lock");
+        let (_, params) = guard
+            .commands
+            .iter()
+            .find(|(method, _)| method == "Browser.setDownloadBehavior")
+            .expect("open_tab with missing download_dir must invoke Browser.setDownloadBehavior");
+        assert_eq!(params["behavior"], "deny");
+        assert_eq!(params["eventsEnabled"], true);
+        assert!(params.get("downloadPath").is_none());
+    }
+
+    drop(fs::remove_dir_all(&dl_dir));
+}
+
+#[tokio::test]
+async fn har_downloads_dialogs_and_console_redact_fragments_userinfo_and_presigned_query_tokens() {
+    let server = RichMockServer::start().await;
+    let workspace = make_temp_dir("redact-telemetry-ws");
+    let dl_dir = make_temp_dir("redact-telemetry-dl");
+    let tool = BrowserTool::new(
+        BrowserToolConfig::new(&server.ws_url)
+            .with_workspace_root(&workspace)
+            .with_download_dir(&dl_dir)
+            .with_policy(
+                BrowserSecurityPolicy::new()
+                    .with_allowed_origin("https://portal.example.com")
+                    .expect("origin"),
+            ),
+    );
+    let caps = portal_caps();
+
+    tool.execute(
+        make_invocation(
+            1,
+            BROWSER_TOOL_ID,
+            json!({
+                "action": "open",
+                "url": "https://portal.example.com/callback#access_token=FRAG_OAUTH_SECRET&state=ok"
+            }),
+            caps.clone(),
+        ),
+        make_ctx(1),
+    )
+    .await
+    .expect("open fragment callback");
+
+    {
+        let mut guard = server.state.lock().expect("lock");
+        guard.queued_events.push(json!({
+            "method": "Browser.downloadWillBegin",
+            "params": {
+                "guid": "dl-secret-1",
+                "url": "https://ghp_user_secret@files.example.com/archive.zip?sig=PRESIGNED_SIG_SECRET&X-Amz-Security-Token=AWS_STS_SECRET",
+                "suggestedFilename": "archive.zip"
+            }
+        }));
+        guard.queued_events.push(json!({
+            "method": "Page.javascriptDialogOpening",
+            "sessionId": "sess-target-1",
+            "params": {
+                "type": "alert",
+                "message": "Check token",
+                "url": "https://portal.example.com/callback#id_token=DIALOG_JWT_SECRET"
+            }
+        }));
+        guard.queued_events.push(json!({
+            "method": "Runtime.exceptionThrown",
+            "sessionId": "sess-target-1",
+            "params": {
+                "exceptionDetails": {
+                    "text": "Unhandled rejection",
+                    "url": "https://portal.example.com/app.js?api_key=CONSOLE_API_KEY#access_token=CONSOLE_FRAG_SECRET",
+                    "lineNumber": 7,
+                    "columnNumber": 3
+                }
+            }
+        }));
+    }
+
+    // Trigger a CDP round-trip so the mock flushes queued events.
+    let har_out = tool
+        .execute(
+            make_invocation(
+                2,
+                BROWSER_TOOL_ID,
+                json!({ "action": "har", "save_path": "out.har" }),
+                caps.clone(),
+            ),
+            make_ctx(2),
+        )
+        .await
+        .expect("export har");
+    let har_disk = fs::read_to_string(workspace.join("out.har")).expect("read out.har");
+    assert!(
+        !har_disk.contains("FRAG_OAUTH_SECRET"),
+        "HAR file leaked URL fragment token: {har_disk}"
+    );
+    assert!(
+        !har_out
+            .details_json
+            .to_string()
+            .contains("FRAG_OAUTH_SECRET"),
+        "HAR tool output leaked URL fragment token"
+    );
+
+    tokio::time::sleep(Duration::from_millis(25)).await;
+
+    let downloads_out = tool
+        .execute(
+            make_invocation(
+                3,
+                BROWSER_TOOL_ID,
+                json!({ "action": "downloads", "operation": "list" }),
+                caps.clone(),
+            ),
+            make_ctx(3),
+        )
+        .await
+        .expect("list downloads");
+    let downloads_json = downloads_out.details_json.to_string();
+    for leaked in ["ghp_user_secret", "PRESIGNED_SIG_SECRET", "AWS_STS_SECRET"] {
+        assert!(
+            !downloads_json.contains(leaked),
+            "downloads list leaked `{leaked}`: {downloads_json}"
+        );
+    }
+
+    let dialog_out = tool
+        .execute(
+            make_invocation(
+                4,
+                BROWSER_TOOL_ID,
+                json!({ "action": "dialog", "operation": "status" }),
+                caps.clone(),
+            ),
+            make_ctx(4),
+        )
+        .await
+        .expect("dialog status");
+    assert!(
+        !dialog_out
+            .details_json
+            .to_string()
+            .contains("DIALOG_JWT_SECRET"),
+        "dialog state leaked fragment token: {}",
+        dialog_out.details_json
+    );
+
+    let console_out = tool
+        .execute(
+            make_invocation(5, BROWSER_TOOL_ID, json!({ "action": "console" }), caps),
+            make_ctx(5),
+        )
+        .await
+        .expect("console messages");
+    let console_json = console_out.details_json.to_string();
+    for leaked in ["CONSOLE_API_KEY", "CONSOLE_FRAG_SECRET"] {
+        assert!(
+            !console_json.contains(leaked),
+            "console output leaked `{leaked}`: {console_json}"
+        );
+    }
+
+    drop(fs::remove_dir_all(&workspace));
+    drop(fs::remove_dir_all(&dl_dir));
 }

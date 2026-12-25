@@ -5,7 +5,11 @@ mod evaluate;
 mod input;
 mod state_dispatch;
 
-use std::{collections::BTreeMap, future::Future, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    future::Future,
+    sync::Arc,
+};
 
 use async_trait::async_trait;
 use oms_contracts::{
@@ -24,9 +28,10 @@ use crate::{
     browser::{config::BrowserToolConfig, supervisor::BrowserSupervisor, tab::normalize_tab_name},
     policy::{
         BROWSER_NAV_CAPABILITY_HANDLE, BROWSER_STORAGE_STATE_EXPORT_OPERATION,
-        BROWSER_STORAGE_STATE_SECRET_HANDLE, BrowserActionKind, NormalizedOrigin,
-        classify_browser_action,
+        BROWSER_STORAGE_STATE_IMPORT_OPERATION, BROWSER_STORAGE_STATE_SECRET_HANDLE,
+        BrowserActionKind, NormalizedOrigin, classify_browser_action,
     },
+    storage::resolve_host_only_cookie_url,
 };
 
 /// Canonical tool identifier advertised by [`BrowserTool`].
@@ -238,30 +243,64 @@ impl Tool for BrowserTool {
                     &self.supervisor,
                     CallPage::ShownIn(input.name.as_deref()),
                 )?);
-                let is_export = input
+                let op = input
                     .operation
                     .as_deref()
                     .unwrap_or("export")
                     .trim()
-                    .eq_ignore_ascii_case("export");
-                if is_export {
+                    .to_ascii_lowercase();
+                #[expect(
+                    clippy::expect_used,
+                    reason = "the handle is a non-empty string constant that always validates"
+                )]
+                let secret_handle = SecretHandleId::new(BROWSER_STORAGE_STATE_SECRET_HANDLE)
+                    .expect("static secret handle valid");
+                if op == "export" {
                     if let Ok(supervisor) = self.supervisor.try_lock() {
                         let destination_origin =
                             supervisor.shown_origin(input.name.as_deref())?.map_or_else(
                                 || "about:blank".to_owned(),
                                 |orig| orig.as_str().to_owned(),
                             );
-                        #[expect(
-                            clippy::expect_used,
-                            reason = "the handle is a non-empty string constant that always validates"
-                        )]
-                        let secret_handle =
-                            SecretHandleId::new(BROWSER_STORAGE_STATE_SECRET_HANDLE)
-                                .expect("static secret handle valid");
                         capabilities.push(CapabilitySpec::SecretUse {
                             secret_handle,
                             destination_origin,
                             operation: BROWSER_STORAGE_STATE_EXPORT_OPERATION.to_owned(),
+                        });
+                    }
+                } else if op == "import" {
+                    let mut target_origins = BTreeSet::new();
+                    let mut fallback_origin: Option<String> = None;
+                    if let Ok(supervisor) = self.supervisor.try_lock() {
+                        if let Some(orig) = supervisor.shown_origin(input.name.as_deref())? {
+                            let canonical = orig.as_str().to_owned();
+                            fallback_origin = Some(canonical.clone());
+                            target_origins.insert(canonical);
+                        }
+                    }
+                    if let Some(inline) = &input.storage_state {
+                        let fallback = fallback_origin.as_deref();
+                        for cookie in &inline.cookies {
+                            if let Ok(cookie_url) = resolve_host_only_cookie_url(cookie, fallback) {
+                                if let Ok(orig) = NormalizedOrigin::parse(&cookie_url) {
+                                    target_origins.insert(orig.as_str().to_owned());
+                                }
+                            }
+                        }
+                        for origin_block in &inline.origins {
+                            if let Ok(orig) = NormalizedOrigin::parse(&origin_block.origin) {
+                                target_origins.insert(orig.as_str().to_owned());
+                            }
+                        }
+                    }
+                    if target_origins.is_empty() {
+                        target_origins.insert("about:blank".to_owned());
+                    }
+                    for destination_origin in target_origins {
+                        capabilities.push(CapabilitySpec::SecretUse {
+                            secret_handle: secret_handle.clone(),
+                            destination_origin,
+                            operation: BROWSER_STORAGE_STATE_IMPORT_OPERATION.to_owned(),
                         });
                     }
                 }

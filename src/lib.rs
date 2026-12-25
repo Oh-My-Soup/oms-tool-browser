@@ -95,10 +95,11 @@ pub use path_confinement::{
 };
 pub use policy::{
     BROWSER_EVAL_CAPABILITY_HANDLE, BROWSER_NAV_CAPABILITY_HANDLE,
-    BROWSER_STORAGE_STATE_EXPORT_OPERATION, BROWSER_STORAGE_STATE_SECRET_HANDLE,
-    BrowserActionAuthority, BrowserActionKind, BrowserCapability, BrowserSecurityPolicy, GrantRule,
-    NormalizedOrigin, SubresourceRule, classify_browser_action, is_loopback_relay_url,
-    validate_navigation_url, validate_navigation_url_with_options,
+    BROWSER_STORAGE_STATE_EXPORT_OPERATION, BROWSER_STORAGE_STATE_IMPORT_OPERATION,
+    BROWSER_STORAGE_STATE_SECRET_HANDLE, BrowserActionAuthority, BrowserActionKind,
+    BrowserCapability, BrowserSecurityPolicy, GrantRule, NormalizedOrigin, SubresourceRule,
+    classify_browser_action, is_loopback_relay_url, validate_navigation_url,
+    validate_navigation_url_with_options,
 };
 pub use screenshot::{
     ImageDimensions, MAX_DIFF_SCOPES_PER_TAB, MAX_SCREENSHOT_BYTES, ScreenshotDiffBaseline,

@@ -120,12 +120,16 @@ pub fn is_sensitive_query_param(name: &str) -> bool {
             .any(|frag| lower.contains(frag))
 }
 
-/// Redact sensitive query parameter values (and any password userinfo) in a URL string (`CS-56`).
+/// Redact sensitive query parameters, fragment parameters, and any userinfo credentials
+/// (username or password) in a URL string (`CS-56`).
 pub fn redact_sensitive_url(raw_url: &str) -> String {
     let Ok(mut parsed) = url::Url::parse(raw_url) else {
         return raw_url.to_owned();
     };
     let mut changed = false;
+    if !parsed.username().is_empty() && parsed.set_username(REDACTED_VALUE).is_ok() {
+        changed = true;
+    }
     if parsed.password().is_some() && parsed.set_password(Some(REDACTED_VALUE)).is_ok() {
         changed = true;
     }
@@ -157,11 +161,55 @@ pub fn redact_sensitive_url(raw_url: &str) -> String {
             parsed.set_query(Some(&encoded_parts.join("&")));
         }
     }
+    if let Some(fragment) = parsed.fragment().map(str::to_owned) {
+        if let Some(redacted_fragment) = redact_sensitive_fragment(&fragment) {
+            parsed.set_fragment(Some(&redacted_fragment));
+            changed = true;
+        }
+    }
     if changed {
         parsed.into()
     } else {
         raw_url.to_owned()
     }
+}
+
+fn redact_sensitive_fragment(fragment: &str) -> Option<String> {
+    if let Some((prefix, query_part)) = fragment.split_once('?') {
+        let redacted_prefix = redact_fragment_pairs(prefix);
+        let redacted_query = redact_fragment_pairs(query_part);
+        if redacted_prefix.is_none() && redacted_query.is_none() {
+            return None;
+        }
+        return Some(format!(
+            "{}?{}",
+            redacted_prefix.as_deref().unwrap_or(prefix),
+            redacted_query.as_deref().unwrap_or(query_part)
+        ));
+    }
+    redact_fragment_pairs(fragment)
+}
+
+fn redact_fragment_pairs(segment: &str) -> Option<String> {
+    if !segment.contains('=') {
+        return None;
+    }
+    let mut changed = false;
+    let mut parts = Vec::new();
+    for item in segment.split('&') {
+        if let Some((raw_key, _)) = item.split_once('=') {
+            let decoded_key = url::form_urlencoded::parse(raw_key.as_bytes())
+                .next()
+                .map_or_else(|| raw_key.to_owned(), |(key, _)| key.into_owned());
+            if is_sensitive_query_param(&decoded_key) {
+                changed = true;
+                parts.push(format!("{raw_key}={REDACTED_VALUE}"));
+                continue;
+            }
+        }
+        parts.push(item.to_owned());
+    }
+    changed.then(|| parts.join("&"))
 }
 
 /// Return a copy of `headers` with all sensitive header values replaced by [`REDACTED_VALUE`].
@@ -804,5 +852,49 @@ mod tests {
             qs.iter()
                 .any(|param| param["name"] == "sig" && param["value"] == REDACTED_VALUE)
         );
+    }
+
+    #[test]
+    fn redact_sensitive_url_scrubs_fragments_username_only_userinfo_and_har_page_url() {
+        let fragment_url = "https://app.example.com/callback#access_token=oauth-secret&id_token=jwt-secret&state=ok";
+        let redacted_frag = redact_sensitive_url(fragment_url);
+        assert!(!redacted_frag.contains("oauth-secret"), "{redacted_frag}");
+        assert!(!redacted_frag.contains("jwt-secret"), "{redacted_frag}");
+        assert!(redacted_frag.contains("state=ok"), "{redacted_frag}");
+        assert!(
+            redacted_frag.contains("access_token=[REDACTED]"),
+            "{redacted_frag}"
+        );
+
+        let spa_frag_url = "https://app.example.com/#/oauth/callback?code=code-secret&access%5Ftoken=enc-tok&page=2";
+        let redacted_spa = redact_sensitive_url(spa_frag_url);
+        assert!(!redacted_spa.contains("code-secret"), "{redacted_spa}");
+        assert!(!redacted_spa.contains("enc-tok"), "{redacted_spa}");
+        assert!(redacted_spa.contains("/oauth/callback?"), "{redacted_spa}");
+        assert!(redacted_spa.contains("page=2"), "{redacted_spa}");
+
+        let benign_anchor = "https://docs.example.com/guide#section-2";
+        assert_eq!(redact_sensitive_url(benign_anchor), benign_anchor);
+
+        let username_only = "https://ghp_secret_pat_token@github.example.com/org/repo";
+        let redacted_user = redact_sensitive_url(username_only);
+        assert!(
+            !redacted_user.contains("ghp_secret_pat_token"),
+            "{redacted_user}"
+        );
+
+        let user_and_pass = "https://svc_user:super_secret_pw@api.example.com/v1";
+        let redacted_both = redact_sensitive_url(user_and_pass);
+        assert!(!redacted_both.contains("svc_user"), "{redacted_both}");
+        assert!(
+            !redacted_both.contains("super_secret_pw"),
+            "{redacted_both}"
+        );
+
+        let ring = NetworkRingBuffer::new(4);
+        let har = ring.export_har(fragment_url, None);
+        let har_text = har.to_string();
+        assert!(!har_text.contains("oauth-secret"), "{har_text}");
+        assert!(!har_text.contains("jwt-secret"), "{har_text}");
     }
 }

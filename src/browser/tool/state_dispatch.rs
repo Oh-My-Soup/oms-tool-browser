@@ -163,6 +163,7 @@ pub(super) async fn run_storage_state_action(
             })
         }
         "import" => {
+            sup.require_any_storage_state_import_grant(input.name.as_deref(), granted)?;
             let loaded_state = if let Some(inline) = &input.storage_state {
                 inline.clone()
             } else if let Some(path) = input.effective_save_path() {

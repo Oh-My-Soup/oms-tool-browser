@@ -7,6 +7,7 @@ mod state_actions;
 
 use std::{
     collections::BTreeMap,
+    fs, io,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -32,7 +33,7 @@ use crate::{
     cdp::{CdpClient, CdpTargetInfo},
     error::BrowserError,
     launcher::ManagedBrowserLauncher,
-    path_confinement::validate_private_storage_root,
+    path_confinement::{resolve_confined_directory, validate_private_storage_root},
     policy::{BrowserSecurityPolicy, NormalizedOrigin, is_loopback_relay_url},
     screenshot::ScreenshotDiffTracker,
 };
@@ -287,6 +288,19 @@ impl BrowserSupervisor {
             })?;
         }
 
+        // Pre-validate configured download directory before opening any CDP target so an invalid
+        // or symlinked download root fails closed without leaking a browser tab. If a configured
+        // root does not exist yet on disk, leave `initial_download_dir` as `None` so
+        // `prepare_target` explicitly sends `Browser.setDownloadBehavior(behavior = "deny")`
+        // instead of breaking fresh workspaces or falling back to Chromium's OS `~/Downloads`.
+        let initial_download_dir = match self.config.download_dir.as_deref() {
+            Some(root) => match fs::symlink_metadata(root) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Ok(_) | Err(_) => Some(resolve_confined_directory(root, None)?),
+            },
+            None => None,
+        };
+
         let new_target = NewTarget {
             target_id: Some(client.target_create_target("about:blank").await?),
             client: &client,
@@ -297,15 +311,12 @@ impl BrowserSupervisor {
             safe_viewport,
             &self.config.policy,
             granted_caps,
+            initial_download_dir.as_deref(),
         )
         .await?;
         let target_id = new_target.keep();
 
-        let telemetry = TabTelemetry::spawn(
-            &client,
-            session_id.clone(),
-            self.config.download_dir.clone(),
-        );
+        let telemetry = TabTelemetry::spawn(&client, session_id.clone(), initial_download_dir);
 
         let tab = ManagedTab {
             name: tab_name.clone(),
@@ -723,13 +734,15 @@ impl Drop for NewTarget<'_> {
     }
 }
 
-/// Attach to a new empty target, hold back its requests, enable telemetry domains, and set its size.
+/// Attach to a new empty target, hold back its requests, enable telemetry domains, confine
+/// downloads, and set its size.
 async fn prepare_target(
     client: &CdpClient,
     target_id: &str,
     viewport: BrowserViewport,
     policy: &BrowserSecurityPolicy,
     granted_caps: &[CapabilitySpec],
+    download_dir: Option<&Path>,
 ) -> Result<(Option<String>, RequestGuard), BrowserError> {
     let session_id = client.target_attach_to_target(target_id).await?;
     client.page_enable(session_id.as_deref()).await?;
@@ -752,5 +765,18 @@ async fn prepare_target(
         .await?;
     client.runtime_enable(session_id.as_deref()).await?;
     client.network_enable(session_id.as_deref()).await?;
+    match download_dir {
+        Some(dir) => {
+            let dir_str = dir.display().to_string();
+            client
+                .set_download_behavior(session_id.as_deref(), "allow", Some(&dir_str))
+                .await?;
+        }
+        None => {
+            client
+                .set_download_behavior(session_id.as_deref(), "deny", None)
+                .await?;
+        }
+    }
     Ok((session_id, requests))
 }

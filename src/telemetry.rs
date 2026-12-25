@@ -208,7 +208,8 @@ impl ConsoleRingBuffer {
                 },
             );
         let location = extract_stack_location(details.get("stackTrace")).or_else(|| {
-            let url = details.get("url").and_then(Value::as_str)?;
+            let raw_url = details.get("url").and_then(Value::as_str)?;
+            let safe_url = redact_sensitive_url(raw_url);
             let line = details
                 .get("lineNumber")
                 .and_then(Value::as_u64)
@@ -217,7 +218,7 @@ impl ConsoleRingBuffer {
                 .get("columnNumber")
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
-            Some(format!("{url}:{line}:{col}"))
+            Some(format!("{safe_url}:{line}:{col}"))
         });
         let stack = details
             .pointer("/exception/description")
@@ -273,16 +274,17 @@ fn format_remote_arg(arg: &Value) -> String {
 
 fn extract_stack_location(stack_trace: Option<&Value>) -> Option<String> {
     let frame = stack_trace?.get("callFrames")?.as_array()?.first()?;
-    let url = frame.get("url").and_then(Value::as_str)?;
-    if url.is_empty() {
+    let raw_url = frame.get("url").and_then(Value::as_str)?;
+    if raw_url.is_empty() {
         return None;
     }
+    let safe_url = redact_sensitive_url(raw_url);
     let line = frame.get("lineNumber").and_then(Value::as_u64).unwrap_or(0);
     let col = frame
         .get("columnNumber")
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    Some(format!("{url}:{line}:{col}"))
+    Some(format!("{safe_url}:{line}:{col}"))
 }
 
 // ============================================================================
@@ -331,11 +333,12 @@ impl DownloadTracker {
         let Some(guid) = params.get("guid").and_then(Value::as_str) else {
             return;
         };
-        let url = params
-            .get("url")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
+        let url = redact_sensitive_url(
+            params
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+        );
         let raw_name = params
             .get("suggestedFilename")
             .and_then(Value::as_str)
@@ -500,11 +503,12 @@ impl DialogTracker {
                 .unwrap_or_default(),
             4096,
         );
-        let url = params
-            .get("url")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
+        let url = redact_sensitive_url(
+            params
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+        );
         let default_prompt = params
             .get("defaultPrompt")
             .and_then(Value::as_str)
@@ -662,5 +666,71 @@ mod tests {
             ring.query(&ConsoleQuery::default()).entries,
             [] as [ConsoleEntry; 0]
         );
+    }
+
+    #[test]
+    fn downloads_dialogs_and_console_locations_redact_sensitive_urls() {
+        let mut downloads = DownloadTracker::default();
+        downloads.record_will_begin(&serde_json::json!({
+            "guid": "dl-1",
+            "url": "https://ghp_dl_secret@files.example.com/a.zip?sig=s3-sig-secret&X-Amz-Security-Token=aws-tok#access_token=frag-dl",
+            "suggestedFilename": "a.zip"
+        }));
+        let listed = downloads.list();
+        assert_eq!(listed.len(), 1);
+        for secret in ["ghp_dl_secret", "s3-sig-secret", "aws-tok", "frag-dl"] {
+            assert!(
+                !listed[0].url.contains(secret),
+                "download url leaked `{secret}`: {}",
+                listed[0].url
+            );
+        }
+
+        let mut dialogs = DialogTracker::default();
+        dialogs.record_opening(&serde_json::json!({
+            "type": "alert",
+            "message": "Continue?",
+            "url": "https://portal.example.com/cb?api_key=dlg-key#id_token=dlg-jwt"
+        }));
+        let dlg_url = dialogs.state().url.expect("dialog url");
+        assert!(!dlg_url.contains("dlg-key"), "{dlg_url}");
+        assert!(!dlg_url.contains("dlg-jwt"), "{dlg_url}");
+
+        let mut console = ConsoleRingBuffer::new(4);
+        console.record_cdp_console_api(&serde_json::json!({
+            "type": "log",
+            "args": [{ "value": "hi" }],
+            "stackTrace": {
+                "callFrames": [{
+                    "url": "https://tok_user@cdn.example.com/app.js?token=stack-tok#session_token=stack-frag",
+                    "lineNumber": 10,
+                    "columnNumber": 2
+                }]
+            }
+        }));
+        console.record_cdp_exception(&serde_json::json!({
+            "exceptionDetails": {
+                "text": "boom",
+                "url": "https://app.example.com/page?code=exc-code#access_token=exc-frag",
+                "lineNumber": 4,
+                "columnNumber": 1
+            }
+        }));
+        let snap = console.query(&ConsoleQuery::default());
+        assert_eq!(snap.entries.len(), 2);
+        let loc_0 = snap.entries[0].location.as_deref().expect("console loc");
+        for secret in ["tok_user", "stack-tok", "stack-frag"] {
+            assert!(
+                !loc_0.contains(secret),
+                "console location leaked `{secret}`: {loc_0}"
+            );
+        }
+        let loc_1 = snap.entries[1].location.as_deref().expect("exc loc");
+        for secret in ["exc-code", "exc-frag"] {
+            assert!(
+                !loc_1.contains(secret),
+                "exception location leaked `{secret}`: {loc_1}"
+            );
+        }
     }
 }

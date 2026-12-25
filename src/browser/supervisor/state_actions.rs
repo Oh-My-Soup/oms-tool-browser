@@ -1,6 +1,6 @@
 //! Telemetry, HAR export, cookies, `storage_state`, downloads, JS dialogs, emulation, and CDP tracing.
 
-use std::time::Duration;
+use std::{collections::BTreeSet, time::Duration};
 
 use oms_contracts::CapabilitySpec;
 use serde_json::{Value, json};
@@ -16,8 +16,8 @@ use crate::{
     policy::NormalizedOrigin,
     storage::{
         BrowserCookie, BrowserStorageState, ISOLATED_READ_STORAGE_FN, ISOLATED_WRITE_STORAGE_FN,
-        MAX_STORAGE_ENTRIES_PER_AREA, OriginStorageState, validate_cookies_for_policy,
-        validate_storage_state_for_policy,
+        MAX_STORAGE_ENTRIES_PER_AREA, OriginStorageState, resolve_host_only_cookie_url,
+        validate_cookies_for_policy, validate_storage_state_for_policy,
     },
     telemetry::{
         ConsoleQuery, ConsoleSnapshot, DialogPolicy, DialogState, NetworkQuery, NetworkSnapshot,
@@ -369,9 +369,29 @@ impl BrowserSupervisor {
         Ok((state, saved_path))
     }
 
+    /// Pre-flight check before reading a private `storage_state` bundle from disk or touching CDP.
+    pub(crate) fn require_any_storage_state_import_grant(
+        &self,
+        name: Option<&str>,
+        granted_caps: &[CapabilitySpec],
+    ) -> Result<(), BrowserError> {
+        if self
+            .config
+            .policy
+            .has_any_storage_state_import_grant(granted_caps)
+        {
+            return Ok(());
+        }
+        let tab_name = normalize_tab_name(name);
+        let hint_origin = self.tabs.get(&tab_name).and_then(|tab| tab.origin.clone());
+        self.config
+            .policy
+            .authorize_storage_state_import(hint_origin.as_ref(), granted_caps)
+    }
+
     /// Import validated [`BrowserStorageState`] cookies and current-origin web storage entries,
-    /// refreshing live frame state before policy/origin checks and asserting exact origin identity
-    /// inside the isolated world before writing storage.
+    /// refreshing live frame state before policy/origin and `SecretUse` checks and asserting exact
+    /// origin identity inside the isolated world before writing storage.
     pub async fn import_storage_state(
         &mut self,
         name: Option<&str>,
@@ -380,6 +400,8 @@ impl BrowserSupervisor {
         granted_caps: &[CapabilitySpec],
     ) -> Result<Value, BrowserError> {
         let tab_name = normalize_tab_name(name);
+        self.require_any_storage_state_import_grant(name, granted_caps)?;
+
         let mut access = self.begin_page_access(&tab_name, granted_caps).await?;
         let (page_url, current_origin) = {
             let tab = self
@@ -393,6 +415,29 @@ impl BrowserSupervisor {
         let fallback = (page_url != "about:blank").then_some(page_url.as_str());
 
         validate_storage_state_for_policy(state, fallback, &self.config.policy, granted_caps)?;
+
+        let mut secret_origins = BTreeSet::new();
+        if let Some(ref origin) = current_origin {
+            secret_origins.insert(origin.clone());
+        }
+        for cookie in &state.cookies {
+            let cookie_url = resolve_host_only_cookie_url(cookie, fallback)?;
+            secret_origins.insert(NormalizedOrigin::parse(&cookie_url)?);
+        }
+        for origin_block in &state.origins {
+            secret_origins.insert(NormalizedOrigin::parse(&origin_block.origin)?);
+        }
+        if secret_origins.is_empty() {
+            self.config
+                .policy
+                .authorize_storage_state_import(None, granted_caps)?;
+        } else {
+            for target_origin in &secret_origins {
+                self.config
+                    .policy
+                    .authorize_storage_state_import(Some(target_origin), granted_caps)?;
+            }
+        }
 
         if !state.cookies.is_empty() {
             access

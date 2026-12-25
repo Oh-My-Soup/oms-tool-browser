@@ -13,8 +13,13 @@ pub const BROWSER_NAV_CAPABILITY_HANDLE: &str = "browser-navigate";
 /// (`storage_state`), keeping raw cookie and web-storage secrets isolated behind explicit high-risk authority.
 pub const BROWSER_STORAGE_STATE_SECRET_HANDLE: &str = "browser-storage-state";
 
-/// Operation identifier paired with [`BROWSER_STORAGE_STATE_SECRET_HANDLE`] in `CapabilitySpec::SecretUse`.
+/// Operation identifier paired with [`BROWSER_STORAGE_STATE_SECRET_HANDLE`] in `CapabilitySpec::SecretUse`
+/// for exporting raw session credentials.
 pub const BROWSER_STORAGE_STATE_EXPORT_OPERATION: &str = "storage_state_export";
+
+/// Operation identifier paired with [`BROWSER_STORAGE_STATE_SECRET_HANDLE`] in `CapabilitySpec::SecretUse`
+/// for importing raw session credentials.
+pub const BROWSER_STORAGE_STATE_IMPORT_OPERATION: &str = "storage_state_import";
 
 /// High-level browser action discriminator used for scheduling and approval classification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -128,4 +133,6 @@ pub enum BrowserCapability {
     BrowserEval,
     /// Raw browser session credential export (`storage_state`), gated behind explicit `SecretUse` authority + `ApprovalSeverity::High`.
     BrowserStorageStateExport,
+    /// Raw browser session credential import (`storage_state`), gated behind explicit `SecretUse` authority + `ApprovalSeverity::High`.
+    BrowserStorageStateImport,
 }

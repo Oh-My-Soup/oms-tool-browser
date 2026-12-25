@@ -15,8 +15,9 @@ use self::ssrf::normalize_host_str;
 pub use self::{
     actions::{
         BROWSER_EVAL_CAPABILITY_HANDLE, BROWSER_NAV_CAPABILITY_HANDLE,
-        BROWSER_STORAGE_STATE_EXPORT_OPERATION, BROWSER_STORAGE_STATE_SECRET_HANDLE,
-        BrowserActionAuthority, BrowserActionKind, BrowserCapability, classify_browser_action,
+        BROWSER_STORAGE_STATE_EXPORT_OPERATION, BROWSER_STORAGE_STATE_IMPORT_OPERATION,
+        BROWSER_STORAGE_STATE_SECRET_HANDLE, BrowserActionAuthority, BrowserActionKind,
+        BrowserCapability, classify_browser_action,
     },
     ssrf::{is_loopback_relay_url, validate_navigation_url, validate_navigation_url_with_options},
     subresource::SubresourceRule,
@@ -245,6 +246,19 @@ impl BrowserSecurityPolicy {
         } else {
             self.static_capabilities
                 .remove(&BrowserCapability::BrowserStorageStateExport);
+        }
+        self
+    }
+
+    /// Explicitly grant raw `storage_state` credential import on the static policy (used only when
+    /// `ToolInvocation` does not carry its own capability set; defaults to `false`).
+    pub fn with_browser_storage_state_import(mut self, enabled: bool) -> Self {
+        if enabled {
+            self.static_capabilities
+                .insert(BrowserCapability::BrowserStorageStateImport);
+        } else {
+            self.static_capabilities
+                .remove(&BrowserCapability::BrowserStorageStateImport);
         }
         self
     }
@@ -484,7 +498,31 @@ impl BrowserSecurityPolicy {
                 .static_capabilities
                 .contains(&BrowserCapability::BrowserStorageStateExport);
         }
-        has_secret_use_grant(granted_caps, SecretOriginMatch::Any, 64)
+        has_secret_use_grant(
+            granted_caps,
+            BROWSER_STORAGE_STATE_EXPORT_OPERATION,
+            SecretOriginMatch::Any,
+            64,
+        )
+    }
+
+    /// Quick pre-flight check whether the caller holds any raw `storage_state` import grant at all,
+    /// failing closed before touching private credential files or CDP.
+    pub(crate) fn has_any_storage_state_import_grant(
+        &self,
+        granted_caps: &[CapabilitySpec],
+    ) -> bool {
+        if granted_caps.is_empty() {
+            return self
+                .static_capabilities
+                .contains(&BrowserCapability::BrowserStorageStateImport);
+        }
+        has_secret_use_grant(
+            granted_caps,
+            BROWSER_STORAGE_STATE_IMPORT_OPERATION,
+            SecretOriginMatch::Any,
+            64,
+        )
     }
 
     /// Enforce that raw `storage_state` credential export is explicitly authorized via a distinct
@@ -502,7 +540,12 @@ impl BrowserSecurityPolicy {
             {
                 return Ok(());
             }
-        } else if has_secret_use_grant(granted_caps, SecretOriginMatch::Exact(tab_origin), 64) {
+        } else if has_secret_use_grant(
+            granted_caps,
+            BROWSER_STORAGE_STATE_EXPORT_OPERATION,
+            SecretOriginMatch::Exact(tab_origin),
+            64,
+        ) {
             return Ok(());
         }
 
@@ -510,6 +553,38 @@ impl BrowserSecurityPolicy {
         Err(BrowserError::StorageStateCapabilityDenied {
             reason: format!(
                 "`storage_state` export requires explicit `SecretUse` grant (`secret_handle={BROWSER_STORAGE_STATE_SECRET_HANDLE}`, `operation={BROWSER_STORAGE_STATE_EXPORT_OPERATION}`, `destination_origin={origin_label}`, `ApprovalSeverity::High`)"
+            ),
+        })
+    }
+
+    /// Enforce that raw `storage_state` credential import is explicitly authorized via a distinct
+    /// high-risk `SecretUse` capability bound to `target_origin` (or static
+    /// [`BrowserCapability::BrowserStorageStateImport`] when `granted_caps` is empty).
+    pub fn authorize_storage_state_import(
+        &self,
+        target_origin: Option<&NormalizedOrigin>,
+        granted_caps: &[CapabilitySpec],
+    ) -> Result<(), BrowserError> {
+        if granted_caps.is_empty() {
+            if self
+                .static_capabilities
+                .contains(&BrowserCapability::BrowserStorageStateImport)
+            {
+                return Ok(());
+            }
+        } else if has_secret_use_grant(
+            granted_caps,
+            BROWSER_STORAGE_STATE_IMPORT_OPERATION,
+            SecretOriginMatch::Exact(target_origin),
+            64,
+        ) {
+            return Ok(());
+        }
+
+        let origin_label = target_origin.map_or("about:blank", NormalizedOrigin::as_str);
+        Err(BrowserError::StorageStateCapabilityDenied {
+            reason: format!(
+                "`storage_state` import requires explicit `SecretUse` grant (`secret_handle={BROWSER_STORAGE_STATE_SECRET_HANDLE}`, `operation={BROWSER_STORAGE_STATE_IMPORT_OPERATION}`, `destination_origin={origin_label}`, `ApprovalSeverity::High`)"
             ),
         })
     }
@@ -523,6 +598,7 @@ enum SecretOriginMatch<'a> {
 
 fn has_secret_use_grant(
     caps: &[CapabilitySpec],
+    expected_operation: &str,
     expected_origin: SecretOriginMatch<'_>,
     depth_left: usize,
 ) -> bool {
@@ -533,7 +609,7 @@ fn has_secret_use_grant(
             operation,
         } => {
             if secret_handle.as_str() != BROWSER_STORAGE_STATE_SECRET_HANDLE
-                || operation != BROWSER_STORAGE_STATE_EXPORT_OPERATION
+                || operation != expected_operation
             {
                 return false;
             }
@@ -547,9 +623,11 @@ fn has_secret_use_grant(
                     .eq_ignore_ascii_case("about:blank"),
             }
         }
-        CapabilitySpec::Delegate { delegatable, .. } => depth_left
-            .checked_sub(1)
-            .is_some_and(|next| has_secret_use_grant(delegatable, expected_origin, next)),
+        CapabilitySpec::Delegate { delegatable, .. } => {
+            depth_left.checked_sub(1).is_some_and(|next| {
+                has_secret_use_grant(delegatable, expected_operation, expected_origin, next)
+            })
+        }
         _ => false,
     })
 }
