@@ -396,7 +396,7 @@ impl BrowserTool {
                         input.name.as_deref(),
                         text,
                         WaitTextOptions {
-                            selector: input.selector.clone(),
+                            selector: input.target_selector().map(str::to_owned),
                             exact: input.exact.unwrap_or(false),
                             state: input.state.unwrap_or(WaitSelectorState::Visible),
                             timeout_ms: input.timeout_ms,

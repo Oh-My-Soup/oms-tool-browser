@@ -155,6 +155,11 @@ impl TabTelemetry {
     }
 
     pub(super) async fn wait_trace_complete(&self, wait_timeout: Duration) {
+        let notified = self.trace_complete_notify.notified();
+        tokio::pin!(notified);
+        // Register the waiter before checking `is_completed()` under lock so a concurrent
+        // `Tracing.tracingComplete` calling `notify_waiters()` cannot be lost.
+        notified.as_mut().enable();
         let already = self
             .state
             .lock()
@@ -162,7 +167,7 @@ impl TabTelemetry {
         if already {
             return;
         }
-        drop(tokio::time::timeout(wait_timeout, self.trace_complete_notify.notified()).await);
+        drop(tokio::time::timeout(wait_timeout, notified).await);
     }
 
     pub(super) fn finish_trace(&self) -> Result<(Vec<Value>, usize, bool), BrowserError> {
@@ -280,5 +285,46 @@ async fn collect_telemetry_events(
             }
             Err(RecvError::Closed) => return,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn wait_trace_complete_does_not_lose_wakeup_between_lock_release_and_await() {
+        let state = Arc::new(Mutex::new(TelemetryState::default()));
+        state
+            .lock()
+            .expect("lock")
+            .trace
+            .start()
+            .expect("start trace");
+        let notify = Arc::new(Notify::new());
+
+        // Exercise the exact `enable()`-before-lock protocol used by `wait_trace_complete`:
+        // notify fires AFTER registration & lock check, BEFORE the future is polled!
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        let already = state.lock().is_ok_and(|guard| guard.trace.is_completed());
+        assert!(!already);
+
+        {
+            let mut guard = state.lock().expect("lock");
+            guard.trace.record_complete();
+            notify.notify_waiters();
+        }
+
+        let started = tokio::time::Instant::now();
+        tokio::time::timeout(Duration::from_secs(3), notified)
+            .await
+            .expect("pinned enabled Notified must not miss notify_waiters()");
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "wakeup must be immediate, not stalled for timeout"
+        );
     }
 }

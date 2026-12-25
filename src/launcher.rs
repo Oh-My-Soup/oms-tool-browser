@@ -1,26 +1,41 @@
-//! Managed headless/headed Chromium/Chrome/Edge browser launcher (`[P1-15]`, RFC-0002 `CS-34`,
-//! `CS-37`).
+//! Managed headless/headed Chromium/Chrome/Edge browser launcher (`[P1-15]`, RFC-0002 `CS-19`,
+//! `CS-34`, `CS-37`, `CS-54`).
 //!
 //! Eliminates mandatory `OMS_BROWSER_CDP_URL` by locating an installed Chromium-family browser
-//! (`CHROME_PATH`, `PATH`, or standard Linux/macOS/Windows paths), spawning it with an isolated
-//! temporary `--user-data-dir` and loopback-only `--remote-debugging-port=0`, verifying the
-//! reported WebSocket endpoint is strictly loopback, and automatically killing the child process
-//! and removing its temporary profile directory on drop.
+//! (`CHROME_PATH`, `PATH`, or standard Linux/macOS/Windows paths), spawning it via
+//! [`oms_confinement::spawn_clean_env`] as an isolated [`oms_confinement::ProcessTree`] with an
+//! isolated temporary `--user-data-dir` and loopback-only `--remote-debugging-port=0`, verifying
+//! the reported WebSocket endpoint is strictly loopback, and automatically killing the entire
+//! browser process tree and removing its temporary profile directory on shutdown or drop.
+//!
+//! # RFC-0002 `CS-19` Justification
+//! - Managed browser spawning uses [`oms_confinement::spawn_clean_env`] (`env_clear()` + minimal
+//!   non-secret system/display allowlist + whole-tree termination via `ProcessTree`) rather than
+//!   [`oms_confinement::spawn_confined`] because Chromium operates its own multi-process sandbox
+//!   (Linux user/PID namespaces + seccomp-BPF, macOS Seatbelt, Windows `AppContainer`) that
+//!   conflicts with an outer `spawn_confined` wrapper.
+//! - Ephemeral OS temp profile directories (`create_isolated_user_data_dir` /
+//!   `cleanup_isolated_user_data_dir`) live outside the user workspace solely to back Chromium's
+//!   `--user-data-dir` flag with `0o700` Unix permissions and deterministic cleanup on drop.
+//! - Reading `DevToolsActivePort` from the profile directory routes through
+//!   [`oms_platform_fs_safe::ConfinedRoot::read_file_bounded`].
 
 mod discovery;
 
 use std::{
     env, fmt, fs,
     path::{Path, PathBuf},
-    process::Stdio,
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 
+use oms_confinement::{
+    CHILD_LOCALE, ProcessTree, StdioConfig, StdioMode, default_search_path, spawn_clean_env,
+};
+use oms_platform_fs_safe::ConfinedRoot;
 use serde::{Deserialize, Serialize};
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
-    process::{Child, Command},
+    io::AsyncReadExt,
     time::{Instant, sleep, timeout},
 };
 use url::Url;
@@ -45,8 +60,29 @@ pub const MAX_LAUNCH_STARTUP_TIMEOUT_MS: u64 = 60_000;
 /// Maximum stderr bytes retained while awaiting the CDP startup banner (`CS-37`).
 pub const MAX_STARTUP_STDERR_BYTES: usize = 256 * 1024;
 
+/// Maximum bytes buffered for any single stderr line during startup (`CS-37`).
+const MAX_STARTUP_STDERR_LINE_BYTES: usize = 16 * 1024;
+
+/// Maximum bytes read from `DevToolsActivePort` (`CS-37`).
+const MAX_ACTIVE_PORT_FILE_BYTES: usize = 4 * 1024;
+
 /// Maximum extra launch arguments accepted from configuration (`CS-37`).
 pub const MAX_EXTRA_LAUNCH_ARGS: usize = 64;
+
+/// Non-secret host display/runtime variables forwarded to a clean-env managed browser process.
+const SAFE_BROWSER_ENV_VARS: &[&str] = &[
+    "HOME",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "XDG_RUNTIME_DIR",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XAUTHORITY",
+    "DBUS_SESSION_BUS_ADDRESS",
+];
 
 /// Process-local monotonic counter ensuring unique isolated temp user-data directories.
 static LAUNCH_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -292,6 +328,23 @@ pub fn parse_devtools_active_port(content: &str) -> Option<String> {
     validate_loopback_ws_url(&candidate).ok()
 }
 
+fn build_clean_browser_env() -> Vec<(String, String)> {
+    let mut env_pairs = vec![
+        ("PATH".to_owned(), default_search_path()),
+        ("LANG".to_owned(), CHILD_LOCALE.to_owned()),
+    ];
+    for name in SAFE_BROWSER_ENV_VARS {
+        if let Ok(value) = env::var(name) {
+            if !value.is_empty() {
+                env_pairs.push(((*name).to_owned(), value));
+            }
+        }
+    }
+    env_pairs
+}
+
+/// Create a unique private temporary directory outside the workspace for Chromium's
+/// `--user-data-dir` profile (`CS-19`: ephemeral OS temp profile owned strictly by this launcher).
 fn create_isolated_user_data_dir(base_root: Option<&Path>) -> Result<PathBuf, BrowserError> {
     let parent = base_root.map_or_else(env::temp_dir, Path::to_path_buf);
     fs::create_dir_all(&parent).map_err(|error| {
@@ -331,13 +384,19 @@ fn create_isolated_user_data_dir(base_root: Option<&Path>) -> Result<PathBuf, Br
     ))
 }
 
-/// Running managed Chromium/Chrome/Edge process with isolated profile and automatic kill-on-drop.
+/// Remove the launcher-owned temporary `--user-data-dir` (`CS-19`).
+fn cleanup_isolated_user_data_dir(dir: &Path) {
+    drop(fs::remove_dir_all(dir));
+}
+
+/// Running managed Chromium/Chrome/Edge process tree with isolated profile and automatic
+/// kill-on-drop.
 pub struct ManagedBrowserLauncher {
     executable_path: PathBuf,
     mode: BrowserMode,
     ws_url: String,
     user_data_dir: PathBuf,
-    child: Option<Child>,
+    child: Option<ProcessTree>,
 }
 
 impl fmt::Debug for ManagedBrowserLauncher {
@@ -360,7 +419,8 @@ impl ManagedBrowserLauncher {
         build_managed_launch_args(config, user_data_dir)
     }
 
-    /// Launch a managed Chromium-family browser with an isolated temporary user-data-dir and
+    /// Launch a managed Chromium-family browser in its own [`ProcessTree`] via
+    /// [`oms_confinement::spawn_clean_env`] with an isolated temporary user-data-dir and
     /// loopback-only CDP WebSocket binding.
     pub async fn launch(config: ManagedBrowserLaunchConfig) -> Result<Self, BrowserError> {
         let executable_path = if let Some(explicit) = &config.executable_path {
@@ -387,23 +447,26 @@ impl ManagedBrowserLauncher {
         let launch_args = match build_managed_launch_args(&config, &user_data_dir) {
             Ok(args) => args,
             Err(error) => {
-                drop(fs::remove_dir_all(&user_data_dir));
+                cleanup_isolated_user_data_dir(&user_data_dir);
                 return Err(error);
             }
         };
 
-        let mut command = Command::new(&executable_path);
-        command
-            .args(&launch_args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-
-        let mut child = match command.spawn() {
-            Ok(child) => child,
+        let browser_env = build_clean_browser_env();
+        let mut child = match spawn_clean_env(
+            &executable_path,
+            &launch_args,
+            None,
+            &browser_env,
+            StdioConfig::Custom {
+                stdin: StdioMode::Null,
+                stdout: StdioMode::Null,
+                stderr: StdioMode::Piped,
+            },
+        ) {
+            Ok(tree) => tree,
             Err(error) => {
-                drop(fs::remove_dir_all(&user_data_dir));
+                cleanup_isolated_user_data_dir(&user_data_dir);
                 return Err(BrowserError::CdpTransport(format!(
                     "failed spawning managed browser `{}`: {error}",
                     executable_path.display()
@@ -428,7 +491,7 @@ impl ManagedBrowserLauncher {
             Err(error) => {
                 drop(child.start_kill());
                 drop(timeout(Duration::from_secs(2), child.wait()).await);
-                drop(fs::remove_dir_all(&user_data_dir));
+                cleanup_isolated_user_data_dir(&user_data_dir);
                 Err(error)
             }
         }
@@ -456,7 +519,7 @@ impl ManagedBrowserLauncher {
 
     /// Child process ID when still running.
     pub fn pid(&self) -> Option<u32> {
-        self.child.as_ref().and_then(Child::id)
+        self.child.as_ref().and_then(ProcessTree::id)
     }
 
     /// Whether the managed browser process is still alive.
@@ -467,13 +530,13 @@ impl ManagedBrowserLauncher {
         matches!(child.try_wait(), Ok(None))
     }
 
-    /// Gracefully kill the managed browser child process, await exit, and remove its temp profile.
+    /// Gracefully kill the managed browser process tree, await exit, and remove its temp profile.
     pub async fn shutdown(&mut self) -> Result<(), BrowserError> {
         if let Some(mut child) = self.child.take() {
             drop(child.start_kill());
             drop(timeout(Duration::from_secs(3), child.wait()).await);
         }
-        drop(fs::remove_dir_all(&self.user_data_dir));
+        cleanup_isolated_user_data_dir(&self.user_data_dir);
         Ok(())
     }
 }
@@ -490,26 +553,106 @@ impl Drop for ManagedBrowserLauncher {
                 std::thread::sleep(Duration::from_millis(10));
             }
         }
-        drop(fs::remove_dir_all(&self.user_data_dir));
+        cleanup_isolated_user_data_dir(&self.user_data_dir);
     }
 }
 
+/// Bounded, cancellation-safe line accumulator for browser startup stderr (`CS-37`).
+#[derive(Default)]
+struct StartupStderrScanner {
+    pending_line: Vec<u8>,
+    pending_line_overflowed: bool,
+    stderr_tail: String,
+}
+
+impl StartupStderrScanner {
+    fn ingest_chunk(&mut self, bytes: &[u8]) -> Option<String> {
+        for &byte in bytes {
+            if byte == b'\n' {
+                if let Some(ws_url) = self.flush_pending_line() {
+                    return Some(ws_url);
+                }
+            } else if !self.pending_line_overflowed {
+                if self.pending_line.len() < MAX_STARTUP_STDERR_LINE_BYTES {
+                    self.pending_line.push(byte);
+                } else {
+                    self.pending_line_overflowed = true;
+                }
+            }
+        }
+        None
+    }
+
+    fn flush_pending_line(&mut self) -> Option<String> {
+        if self.pending_line.is_empty() {
+            self.pending_line_overflowed = false;
+            return None;
+        }
+        let line = String::from_utf8_lossy(&self.pending_line).into_owned();
+        self.pending_line.clear();
+        self.pending_line_overflowed = false;
+
+        if self.stderr_tail.len() < MAX_STARTUP_STDERR_BYTES {
+            let budget = MAX_STARTUP_STDERR_BYTES.saturating_sub(self.stderr_tail.len());
+            let kept = line.floor_char_boundary(budget);
+            self.stderr_tail
+                .push_str(line.get(..kept).unwrap_or_default());
+            if self.stderr_tail.len() < MAX_STARTUP_STDERR_BYTES {
+                self.stderr_tail.push('\n');
+            }
+        }
+        parse_devtools_listening_ws_url(&line)
+    }
+
+    fn tail(&self) -> &str {
+        self.stderr_tail.trim()
+    }
+}
+
+fn ensure_child_alive(child: &mut ProcessTree, stderr_tail: &str) -> Result<(), BrowserError> {
+    match child.try_wait() {
+        Ok(None) => Ok(()),
+        Ok(Some(status)) => Err(BrowserError::CdpTransport(if stderr_tail.is_empty() {
+            format!("managed browser exited before publishing CDP endpoint (status={status})")
+        } else {
+            format!(
+                "managed browser exited before publishing CDP endpoint (status={status}): {stderr_tail}"
+            )
+        })),
+        Err(error) => Err(BrowserError::CdpTransport(format!(
+            "failed polling managed browser process status: {error}"
+        ))),
+    }
+}
+
+fn read_devtools_active_port(profile_root: Option<&ConfinedRoot>) -> Option<String> {
+    let bounded = profile_root?
+        .read_file_bounded("DevToolsActivePort", MAX_ACTIVE_PORT_FILE_BYTES)
+        .ok()?;
+    if bounded.truncated {
+        return None;
+    }
+    let content = std::str::from_utf8(&bounded.bytes).ok()?;
+    parse_devtools_active_port(content)
+}
+
 async fn await_devtools_ws_url(
-    child: &mut Child,
+    child: &mut ProcessTree,
     user_data_dir: &Path,
     startup_timeout: Duration,
 ) -> Result<String, BrowserError> {
     let deadline = Instant::now() + startup_timeout;
-    let active_port_path = user_data_dir.join("DevToolsActivePort");
-    let mut stderr_reader = child.stderr.take().map(BufReader::new);
-    let mut stderr_tail = String::new();
-    let mut line_buf = String::new();
+    let confined_profile = ConfinedRoot::open(user_data_dir).ok();
+    let mut stderr = child.take_stderr();
+    let mut scanner = StartupStderrScanner::default();
+    let mut chunk = [0u8; 4096];
 
     loop {
-        if let Ok(content) = fs::read_to_string(&active_port_path) {
-            if let Some(ws_url) = parse_devtools_active_port(&content) {
-                return Ok(ws_url);
-            }
+        ensure_child_alive(child, scanner.tail())?;
+
+        if let Some(ws_url) = read_devtools_active_port(confined_profile.as_ref()) {
+            ensure_child_alive(child, scanner.tail())?;
+            return Ok(ws_url);
         }
 
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -520,21 +663,27 @@ async fn await_devtools_ws_url(
             });
         }
 
-        if let Some(reader) = stderr_reader.as_mut() {
-            line_buf.clear();
+        if let Some(pipe) = stderr.as_mut() {
             let poll_slice = remaining.min(Duration::from_millis(50));
-            match timeout(poll_slice, reader.read_line(&mut line_buf)).await {
-                Ok(Ok(0) | Err(_)) => {
-                    stderr_reader = None;
-                }
-                Ok(Ok(_)) => {
-                    if let Some(ws_url) = parse_devtools_listening_ws_url(&line_buf) {
+            // `AsyncReadExt::read` is cancellation-safe; partial lines are preserved in `scanner`.
+            match timeout(poll_slice, pipe.read(&mut chunk)).await {
+                Ok(Ok(0)) => {
+                    let candidate = scanner.flush_pending_line();
+                    stderr = None;
+                    if let Some(ws_url) = candidate {
+                        ensure_child_alive(child, scanner.tail())?;
                         return Ok(ws_url);
                     }
-                    if stderr_tail.len() < MAX_STARTUP_STDERR_BYTES {
-                        let budget = MAX_STARTUP_STDERR_BYTES.saturating_sub(stderr_tail.len());
-                        let kept = line_buf.floor_char_boundary(budget);
-                        stderr_tail.push_str(line_buf.get(..kept).unwrap_or_default());
+                }
+                Ok(Err(_)) => {
+                    stderr = None;
+                }
+                Ok(Ok(bytes_read)) => {
+                    if let Some(ws_url) =
+                        scanner.ingest_chunk(chunk.get(..bytes_read).unwrap_or_default())
+                    {
+                        ensure_child_alive(child, scanner.tail())?;
+                        return Ok(ws_url);
                     }
                 }
                 Err(_) => {}
@@ -543,21 +692,7 @@ async fn await_devtools_ws_url(
             sleep(remaining.min(Duration::from_millis(25))).await;
         }
 
-        if let Ok(Some(status)) = child.try_wait() {
-            if let Ok(content) = fs::read_to_string(&active_port_path) {
-                if let Some(ws_url) = parse_devtools_active_port(&content) {
-                    return Ok(ws_url);
-                }
-            }
-            let detail = stderr_tail.trim();
-            return Err(BrowserError::CdpTransport(if detail.is_empty() {
-                format!("managed browser exited before publishing CDP endpoint (status={status})")
-            } else {
-                format!(
-                    "managed browser exited before publishing CDP endpoint (status={status}): {detail}"
-                )
-            }));
-        }
+        ensure_child_alive(child, scanner.tail())?;
     }
 }
 
@@ -627,5 +762,100 @@ mod tests {
         );
         assert!(validate_loopback_ws_url("http://127.0.0.1:9222/json").is_err());
         assert!(validate_loopback_ws_url("ws://user:pass@127.0.0.1:9222/x").is_err());
+    }
+
+    #[test]
+    fn startup_stderr_scanner_preserves_split_lines_and_bounds_oversized_lines() {
+        let mut scanner = StartupStderrScanner::default();
+
+        // Line split across multiple chunks without losing bytes.
+        assert_eq!(scanner.ingest_chunk(b"DevTools listen"), None);
+        assert_eq!(
+            scanner.ingest_chunk(b"ing on ws://127.0.0.1:41234/devtools/browser/split-ok\n"),
+            Some("ws://127.0.0.1:41234/devtools/browser/split-ok".to_owned())
+        );
+
+        // Oversized line without newline stays bounded and does not corrupt the next banner line.
+        let huge = vec![b'A'; MAX_STARTUP_STDERR_LINE_BYTES * 3];
+        assert_eq!(scanner.ingest_chunk(&huge), None);
+        assert_eq!(scanner.pending_line.len(), MAX_STARTUP_STDERR_LINE_BYTES);
+        assert_eq!(
+            scanner.ingest_chunk(
+                b"\nDevTools listening on ws://127.0.0.1:45555/devtools/browser/after-huge\n"
+            ),
+            Some("ws://127.0.0.1:45555/devtools/browser/after-huge".to_owned())
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn launcher_reassembles_split_stderr_banner_and_rejects_exited_child_with_active_port() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = env::temp_dir().join(format!(
+            "oms-launcher-edge-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |dur| dur.as_nanos())
+        ));
+        fs::create_dir_all(&root).expect("create temp root");
+
+        // 1. Split stderr banner across a >50ms pause must still be reassembled cleanly.
+        let split_script = root.join("split-chrome.sh");
+        fs::write(
+            &split_script,
+            "#!/bin/sh\n\
+             printf 'DevTools listening on ' >&2\n\
+             sleep 0.12\n\
+             printf 'ws://127.0.0.1:43210/devtools/browser/split-live\\n' >&2\n\
+             exec tail -f /dev/null\n",
+        )
+        .expect("write split script");
+        fs::set_permissions(&split_script, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let mut launched = ManagedBrowserLauncher::launch(
+            ManagedBrowserLaunchConfig::default()
+                .with_executable_path(&split_script)
+                .with_user_data_dir_root(&root)
+                .with_startup_timeout_ms(5_000),
+        )
+        .await
+        .expect("split stderr banner across >50ms boundary must succeed");
+        assert_eq!(
+            launched.ws_url(),
+            "ws://127.0.0.1:43210/devtools/browser/split-live"
+        );
+        assert!(launched.is_running());
+        launched.shutdown().await.expect("shutdown");
+
+        // 2. Child that writes DevToolsActivePort and immediately exits must fail closed!
+        let exiting_script = root.join("exiting-chrome.sh");
+        fs::write(
+            &exiting_script,
+            "#!/bin/sh\n\
+             for arg in \"$@\"; do\n\
+               case \"$arg\" in\n\
+                 --user-data-dir=*) dir=\"${arg#--user-data-dir=}\" ;;\n\
+               esac\n\
+             done\n\
+             sleep 0.08\n\
+             printf '43211\\n/devtools/browser/dead\\n' > \"$dir/DevToolsActivePort\"\n\
+             exit 1\n",
+        )
+        .expect("write exiting script");
+        fs::set_permissions(&exiting_script, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let err = ManagedBrowserLauncher::launch(
+            ManagedBrowserLaunchConfig::default()
+                .with_executable_path(&exiting_script)
+                .with_user_data_dir_root(&root)
+                .with_startup_timeout_ms(5_000),
+        )
+        .await
+        .expect_err("exited child with DevToolsActivePort must fail closed");
+        assert!(matches!(err, BrowserError::CdpTransport(_)), "got {err:?}");
+
+        drop(fs::remove_dir_all(&root));
     }
 }

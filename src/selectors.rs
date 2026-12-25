@@ -84,13 +84,27 @@ pub fn parse_browser_selector(raw: &str) -> Result<BrowserSelector, BrowserError
             .trim()
             .strip_prefix("frame=")
             .unwrap_or(segment.as_str());
-        frames.push(parse_single_selector(stripped)?);
+        let frame_selector = parse_single_selector(stripped)?;
+        if matches!(frame_selector, BrowserSelector::AriaRef { .. }) {
+            return Err(BrowserError::InvalidArgument(format!(
+                "ARIA ref `{stripped}` cannot be used as an iframe segment inside an iframe chain; use CSS, `role=`, or `text=`"
+            )));
+        }
+        frames.push(frame_selector);
     }
     let last = segments.last().ok_or_else(|| {
         BrowserError::InvalidArgument("iframe chain selector missing target segment".to_owned())
     })?;
-    let target = Box::new(parse_single_selector(last)?);
-    Ok(BrowserSelector::IframeChain { frames, target })
+    let target_selector = parse_single_selector(last)?;
+    if matches!(target_selector, BrowserSelector::AriaRef { .. }) {
+        return Err(BrowserError::InvalidArgument(format!(
+            "ARIA ref `{last}` cannot be used as the target of an iframe chain; use CSS, `role=`, or `text=`"
+        )));
+    }
+    Ok(BrowserSelector::IframeChain {
+        frames,
+        target: Box::new(target_selector),
+    })
 }
 
 fn split_iframe_chain(input: &str) -> Result<Vec<String>, BrowserError> {
@@ -322,11 +336,11 @@ fn parse_quoted_or_bare(input: &str) -> Result<(String, &str), BrowserError> {
     }
 }
 
-/// Static isolated-world JS helper resolving a [`BrowserSelector`] JSON payload into a DOM element
-/// (including `role=`, `text=`, `css=`, and same-origin `iframe_chain` traversal) and returning
-/// click/visibility geometry or state.
-pub(crate) const ISOLATED_LOCATE_ELEMENT_FN: &str = r#"function (selectorSpec, options) {
-  const MAX_SCAN = 10000;
+/// Single shared isolated-world selector resolution engine (`CS-85`: one source of truth for
+/// `ISOLATED_LOCATE_ELEMENT_FN`, `ISOLATED_FIND_NODE_HANDLE_FN`, and `ISOLATED_CONTAINS_TEXT_FN`).
+macro_rules! isolated_selector_core_js {
+    () => {
+        r#"  const MAX_SCAN = 10000;
   const collapse = (val) => String(val ?? "").replace(/\s+/g, " ").trim();
   const implicitRole = (el) => {
     const explicit = el.getAttribute?.("role");
@@ -380,9 +394,13 @@ pub(crate) const ISOLATED_LOCATE_ELEMENT_FN: &str = r#"function (selectorSpec, o
     return rect.width > 0 && rect.height > 0;
   };
   const findInDoc = (doc, spec) => {
-    if (!doc) return null;
+    if (!doc || !spec) return null;
     if (spec.kind === "css") {
-      return doc.querySelector(spec.css);
+      try {
+        return doc.querySelector(spec.css);
+      } catch {
+        return null;
+      }
     }
     if (spec.kind === "role") {
       const nodes = doc.querySelectorAll("*");
@@ -419,35 +437,61 @@ pub(crate) const ISOLATED_LOCATE_ELEMENT_FN: &str = r#"function (selectorSpec, o
     }
     return null;
   };
-  let currentDoc = document;
+  const resolveSelector = (selectorSpec) => {
+    let currentDoc = document;
+    const frameElements = [];
+    let targetSpec = selectorSpec;
+    if (selectorSpec && selectorSpec.kind === "iframe_chain") {
+      for (const frameSpec of selectorSpec.frames || []) {
+        const frameEl = findInDoc(currentDoc, frameSpec);
+        if (!frameEl) return { el: null, frameElements, reason: "iframe not found" };
+        frameElements.push(frameEl);
+        try {
+          currentDoc = frameEl.contentDocument;
+        } catch {
+          return { el: null, frameElements, reason: "cross-origin iframe is inaccessible" };
+        }
+        if (!currentDoc) return { el: null, frameElements, reason: "iframe has no accessible document" };
+      }
+      targetSpec = selectorSpec.target;
+    }
+    const el = findInDoc(currentDoc, targetSpec);
+    return { el, frameElements, reason: el ? null : "no matching element found" };
+  };"#
+    };
+}
+
+/// Static isolated-world JS helper resolving a [`BrowserSelector`] JSON payload into a DOM element
+/// (including `role=`, `text=`, `css=`, and same-origin `iframe_chain` traversal) and returning
+/// click/visibility geometry AFTER any requested scrolling completes.
+pub(crate) const ISOLATED_LOCATE_ELEMENT_FN: &str = concat!(
+    "function (selectorSpec, options) {\n",
+    isolated_selector_core_js!(),
+    r#"
+  const resolved = resolveSelector(selectorSpec);
+  if (!resolved.el) return { found: false, reason: resolved.reason || undefined };
+  const el = resolved.el;
+  if (options && options.scrollIntoView) {
+    for (const frameEl of resolved.frameElements) {
+      if (typeof frameEl.scrollIntoView === "function") {
+        frameEl.scrollIntoView({ block: "center", inline: "center" });
+      }
+    }
+    if (typeof el.scrollIntoView === "function") {
+      el.scrollIntoView({ block: "center", inline: "center" });
+    }
+  }
   let offsetX = 0;
   let offsetY = 0;
-  let targetSpec = selectorSpec;
-  if (selectorSpec.kind === "iframe_chain") {
-    for (const frameSpec of selectorSpec.frames || []) {
-      const frameEl = findInDoc(currentDoc, frameSpec);
-      if (!frameEl) return { found: false, reason: "iframe not found" };
-      const frameRect = frameEl.getBoundingClientRect();
-      offsetX += frameRect.left;
-      offsetY += frameRect.top;
-      try {
-        currentDoc = frameEl.contentDocument;
-      } catch {
-        return { found: false, reason: "cross-origin iframe is inaccessible" };
-      }
-      if (!currentDoc) return { found: false, reason: "iframe has no accessible document" };
-    }
-    targetSpec = selectorSpec.target;
-  }
-  const el = findInDoc(currentDoc, targetSpec);
-  if (!el) return { found: false };
-  if (options && options.scrollIntoView && typeof el.scrollIntoView === "function") {
-    el.scrollIntoView({ block: "center", inline: "center" });
+  for (const frameEl of resolved.frameElements) {
+    const frameRect = frameEl.getBoundingClientRect();
+    offsetX += frameRect.left + (frameEl.clientLeft || 0);
+    offsetY += frameRect.top + (frameEl.clientTop || 0);
   }
   const rect = el.getBoundingClientRect();
   return {
     found: true,
-    visible: isVisible(el),
+    visible: isVisible(el) && resolved.frameElements.every(isVisible),
     tag: (el.localName || "").toLowerCase(),
     role: implicitRole(el),
     name: accessibleName(el).slice(0, 200),
@@ -456,87 +500,18 @@ pub(crate) const ISOLATED_LOCATE_ELEMENT_FN: &str = r#"function (selectorSpec, o
     width: rect.width,
     height: rect.height,
   };
-}"#;
+}"#
+);
 
 /// Static isolated-world JS helper resolving a [`BrowserSelector`] to the live DOM Element handle
 /// (returned as remote object, not by value) for `DOM.setFileInputFiles`, `select_option`, `set_checked`.
-pub(crate) const ISOLATED_FIND_NODE_HANDLE_FN: &str = r#"function (selectorSpec) {
-  const MAX_SCAN = 10000;
-  const collapse = (val) => String(val ?? "").replace(/\s+/g, " ").trim();
-  const implicitRole = (el) => {
-    const explicit = el.getAttribute?.("role");
-    if (explicit) return explicit.trim().toLowerCase().split(/\s+/)[0];
-    const tag = (el.localName || "").toLowerCase();
-    if (tag === "button") return "button";
-    if (tag === "a" && el.hasAttribute("href")) return "link";
-    if (tag === "select") return el.multiple ? "listbox" : "combobox";
-    if (tag === "textarea") return "textbox";
-    if (tag === "option") return "option";
-    if (tag === "input") {
-      const t = (el.getAttribute("type") || "text").toLowerCase();
-      if (t === "checkbox") return "checkbox";
-      if (t === "radio") return "radio";
-      if (t === "button" || t === "submit" || t === "reset") return "button";
-      return "textbox";
-    }
-    return tag;
-  };
-  const accessibleName = (el) => {
-    const aria = el.getAttribute?.("aria-label");
-    if (aria) return collapse(aria);
-    if (el.labels && el.labels.length > 0) {
-      const joined = Array.from(el.labels).map((lbl) => collapse(lbl.textContent)).filter(Boolean).join(" ");
-      if (joined) return joined;
-    }
-    return collapse(el.innerText || el.textContent || el.getAttribute?.("placeholder") || el.value);
-  };
-  const findInDoc = (doc, spec) => {
-    if (!doc) return null;
-    if (spec.kind === "css") return doc.querySelector(spec.css);
-    if (spec.kind === "role") {
-      const nodes = doc.querySelectorAll("*");
-      const limit = Math.min(nodes.length, MAX_SCAN);
-      const wantRole = String(spec.role || "").toLowerCase();
-      const wantName = spec.name != null ? collapse(spec.name) : null;
-      for (let idx = 0; idx < limit; idx += 1) {
-        const el = nodes[idx];
-        if (implicitRole(el) !== wantRole) continue;
-        if (wantName !== null) {
-          const got = accessibleName(el);
-          const matched = spec.exact ? got === wantName : got.toLowerCase().includes(wantName.toLowerCase());
-          if (!matched) continue;
-        }
-        return el;
-      }
-      return null;
-    }
-    if (spec.kind === "text") {
-      const want = collapse(spec.text);
-      const wantLower = want.toLowerCase();
-      const nodes = doc.querySelectorAll("*");
-      const limit = Math.min(nodes.length, MAX_SCAN);
-      let best = null;
-      for (let idx = 0; idx < limit; idx += 1) {
-        const el = nodes[idx];
-        const text = collapse(el.innerText || el.textContent);
-        if (spec.exact ? text === want : text.toLowerCase().includes(wantLower)) best = el;
-      }
-      return best;
-    }
-    return null;
-  };
-  let currentDoc = document;
-  let targetSpec = selectorSpec;
-  if (selectorSpec.kind === "iframe_chain") {
-    for (const frameSpec of selectorSpec.frames || []) {
-      const frameEl = findInDoc(currentDoc, frameSpec);
-      if (!frameEl || !frameEl.contentDocument) return null;
-      currentDoc = frameEl.contentDocument;
-    }
-    targetSpec = selectorSpec.target;
-  }
-  return findInDoc(currentDoc, targetSpec);
-}"#;
+pub(crate) const ISOLATED_FIND_NODE_HANDLE_FN: &str = concat!(
+    "function (selectorSpec) {\n",
+    isolated_selector_core_js!(),
+    r#"
+  return resolveSelector(selectorSpec).el;
+}"#
+);
 
 /// Static isolated-world JS helper selecting `<option>`(s) on a `<select>` element.
 pub(crate) const ISOLATED_SELECT_OPTION_FN: &str = r#"function (criteria) {
@@ -604,23 +579,53 @@ pub(crate) const ISOLATED_SET_CHECKED_FN: &str = r#"function (desiredChecked) {
   return { ok: false, error: "target element is not a checkbox, radio, or switch" };
 }"#;
 
-/// Static isolated-world JS helper searching for text in the document (or scoped iframe chain).
-pub(crate) const ISOLATED_CONTAINS_TEXT_FN: &str = r#"function (query) {
-  const collapse = (val) => String(val ?? "").replace(/\s+/g, " ").trim();
-  let currentDoc = document;
-  if (query.frameChain && Array.isArray(query.frameChain)) {
-    for (const css of query.frameChain) {
-      const frameEl = currentDoc.querySelector(css);
-      if (!frameEl || !frameEl.contentDocument) return { found: false };
-      currentDoc = frameEl.contentDocument;
-    }
+/// Static isolated-world JS helper searching for text in the document or inside any parsed rich
+/// [`BrowserSelector`] scope (`css=`, `role=`, `text=`, `iframe >> ...`).
+pub(crate) const ISOLATED_CONTAINS_TEXT_FN: &str = concat!(
+    "function (query) {\n",
+    isolated_selector_core_js!(),
+    r#"
+  let root = document.body || document.documentElement;
+  let frameElements = [];
+  if (query.scopeSelector) {
+    const resolved = resolveSelector(query.scopeSelector);
+    if (!resolved.el) return { found: false, visible: false };
+    root = resolved.el;
+    frameElements = resolved.frameElements;
   }
-  const root = query.scopeCss ? currentDoc.querySelector(query.scopeCss) : currentDoc.body || currentDoc.documentElement;
-  if (!root) return { found: false };
-  const hay = collapse(root.innerText || root.textContent);
+  if (!root) return { found: false, visible: false };
   const needle = collapse(query.text);
-  const matched = query.exact ? hay === needle : hay.toLowerCase().includes(needle.toLowerCase());
-  return { found: matched };
+  const needleLower = needle.toLowerCase();
+  const attachedHay = collapse(root.textContent ?? root.innerText ?? "");
+  const visibleHay = collapse(root.innerText !== undefined ? root.innerText : root.textContent);
+  const attachedMatched = query.exact ? attachedHay === needle : attachedHay.toLowerCase().includes(needleLower);
+  const visibleTextMatched = query.exact ? visibleHay === needle : visibleHay.toLowerCase().includes(needleLower);
+  const rootStyle = (root.ownerDocument?.defaultView || window).getComputedStyle(root);
+  const rootStyleVisible = Boolean(rootStyle && rootStyle.display !== "none" && rootStyle.visibility !== "hidden" && Number(rootStyle.opacity) !== 0);
+  const scopedVisible = query.scopeSelector ? isVisible(root) : rootStyleVisible;
+  const visible = visibleTextMatched && scopedVisible && frameElements.every(isVisible);
+  return { found: attachedMatched, visible };
+}"#
+);
+
+/// Static isolated-world JS helper checking text content and visibility on a specific resolved
+/// DOM element (`this`), used when `wait_for_text` is scoped by an ARIA ref.
+pub(crate) const ISOLATED_NODE_CONTAINS_TEXT_FN: &str = r#"function (query) {
+  const checkNodeText = (node) => {
+    if (!node || !node.isConnected) return { found: false, visible: false };
+    const collapse = (val) => String(val ?? "").replace(/\s+/g, " ").trim();
+    const needle = collapse(query.text);
+    const needleLower = needle.toLowerCase();
+    const attachedHay = collapse(node.textContent ?? node.innerText ?? "");
+    const visibleHay = collapse(node.innerText !== undefined ? node.innerText : node.textContent);
+    const found = query.exact ? attachedHay === needle : attachedHay.toLowerCase().includes(needleLower);
+    const visibleText = query.exact ? visibleHay === needle : visibleHay.toLowerCase().includes(needleLower);
+    const style = (node.ownerDocument?.defaultView || window).getComputedStyle(node);
+    const rect = node.getBoundingClientRect();
+    const visible = visibleText && Boolean(style && style.display !== "none" && style.visibility !== "hidden" && Number(style.opacity) !== 0 && rect.width > 0 && rect.height > 0);
+    return { found, visible };
+  };
+  return checkNodeText(this);
 }"#;
 
 #[cfg(test)]
@@ -690,5 +695,48 @@ mod tests {
         assert!(parse_browser_selector("role=button[name=\"unclosed]").is_err());
         let too_deep = ["iframe"; MAX_IFRAME_DEPTH + 2].join(" >> ");
         assert!(parse_browser_selector(&too_deep).is_err());
+
+        // AriaRef inside iframe chain must be rejected cleanly instead of silently failing in JS.
+        for bad_chain in [
+            "iframe#checkout >> e1",
+            "iframe#checkout >> @e2",
+            "iframe#checkout >> aria-ref=e3",
+            "e1 >> button.pay",
+            "frame=e1 >> button.pay",
+        ] {
+            assert!(
+                parse_browser_selector(bad_chain).is_err(),
+                "expected rejection for AriaRef in iframe chain `{bad_chain}`"
+            );
+        }
+    }
+
+    #[test]
+    fn isolated_selector_scripts_share_core_engine_and_measure_iframe_after_scroll() {
+        // Shared engine parity between locate, find-node-handle, and contains-text (`CS-85`).
+        for script in [
+            ISOLATED_LOCATE_ELEMENT_FN,
+            ISOLATED_FIND_NODE_HANDLE_FN,
+            ISOLATED_CONTAINS_TEXT_FN,
+        ] {
+            assert!(script.contains("aria-labelledby"));
+            assert!(script.contains("getAttribute?.(\"alt\")"));
+            assert!(script.contains("getAttribute?.(\"title\")"));
+            assert!(script.contains("tag === \"noscript\""));
+            assert!(script.contains("cross-origin iframe is inaccessible"));
+            assert!(script.contains("resolveSelector"));
+        }
+
+        // In ISOLATED_LOCATE_ELEMENT_FN, iframe `frameRect` MUST be measured AFTER `scrollIntoView`.
+        let scroll_idx = ISOLATED_LOCATE_ELEMENT_FN
+            .find("el.scrollIntoView")
+            .expect("scrollIntoView present");
+        let frame_rect_idx = ISOLATED_LOCATE_ELEMENT_FN
+            .find("const frameRect = frameEl.getBoundingClientRect()")
+            .expect("frameRect measurement present");
+        assert!(
+            frame_rect_idx > scroll_idx,
+            "iframe frameRect must be measured after scrollIntoView"
+        );
     }
 }

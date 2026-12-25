@@ -133,6 +133,11 @@ impl BrowserSupervisor {
                         "selector `{raw_selector}` did not match: {detail}"
                     )));
                 }
+                if !located.visible {
+                    return Err(BrowserError::InvalidArgument(format!(
+                        "selector `{raw_selector}` is not visible"
+                    )));
+                }
                 let elem_box = AriaElementBox {
                     x: located.x,
                     y: located.y,
@@ -197,7 +202,11 @@ impl BrowserSupervisor {
                 let located = Self::locate_rich_selector(access, &other, true).await?;
                 self.check_page_origin(tab_name, granted_caps, access)
                     .await?;
-                if !located.found || located.width <= 0.0 || located.height <= 0.0 {
+                if !located.found
+                    || !located.visible
+                    || located.width <= 0.0
+                    || located.height <= 0.0
+                {
                     return Err(BrowserError::InvalidArgument(format!(
                         "selector `{raw_selector}` has no visible layout box"
                     )));

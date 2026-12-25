@@ -52,6 +52,7 @@ pub struct BrowserSupervisor {
     config: BrowserToolConfig,
     mode: BrowserMode,
     client: Option<CdpClient>,
+    active_ws_url: Option<String>,
     managed_browser: Option<ManagedBrowserLauncher>,
     tabs: BTreeMap<String, ManagedTab>,
 }
@@ -79,6 +80,7 @@ impl BrowserSupervisor {
             config,
             mode,
             client: None,
+            active_ws_url: None,
             managed_browser: None,
             tabs: BTreeMap::new(),
         }
@@ -157,7 +159,6 @@ impl BrowserSupervisor {
         let launcher = ManagedBrowserLauncher::launch(launch_cfg).await?;
         let ws_url = launcher.ws_url().to_owned();
         self.managed_browser = Some(launcher);
-        self.config.cdp_ws_url.clone_from(&ws_url);
         Ok(ws_url)
     }
 
@@ -165,9 +166,18 @@ impl BrowserSupervisor {
         &mut self,
         override_ws_url: Option<&str>,
     ) -> Result<CdpClient, BrowserError> {
-        let new_ws_url = override_ws_url.filter(|custom| *custom != self.config.cdp_ws_url);
-        if let Some(custom) = new_ws_url {
-            if !self.config.allow_loopback_relay_override || !is_loopback_relay_url(custom) {
+        let connect_timeout = Duration::from_millis(self.config.command_timeout_ms);
+        let trimmed_override = override_ws_url
+            .map(str::trim)
+            .filter(|custom| !custom.is_empty());
+
+        if let Some(custom) = trimmed_override {
+            let matches_active = self.active_ws_url.as_deref() == Some(custom);
+            if matches_active {
+                if let Some(existing) = self.client.as_ref().filter(|client| !client.is_closed()) {
+                    return Ok(existing.clone());
+                }
+            } else if !self.config.allow_loopback_relay_override || !is_loopback_relay_url(custom) {
                 return Err(BrowserError::SsrfBlocked {
                     url: custom.to_owned(),
                     reason:
@@ -175,32 +185,50 @@ impl BrowserSupervisor {
                             .to_owned(),
                 });
             }
-        } else {
-            if let Some(existing) = self.client.as_ref().filter(|client| !client.is_closed()) {
-                return Ok(existing.clone());
-            }
-            if self.config.auto_launch || self.config.cdp_ws_url.trim().is_empty() {
-                let managed_ws = self.ensure_managed_browser().await?;
-                let client = CdpClient::connect(
-                    &managed_ws,
-                    Duration::from_millis(self.config.command_timeout_ms),
-                )
-                .await?;
-                self.client = Some(client.clone());
-                return Ok(client);
+
+            let client = CdpClient::connect(custom, connect_timeout).await?;
+            // Only now, so that a wrong address does not replace a connection that works.
+            custom.clone_into(&mut self.config.cdp_ws_url);
+            self.active_ws_url = Some(custom.to_owned());
+            self.client = Some(client.clone());
+            return Ok(client);
+        }
+
+        if let Some(existing) = self.client.as_ref().filter(|client| !client.is_closed()) {
+            return Ok(existing.clone());
+        }
+
+        let configured_ws = self.config.cdp_ws_url.trim().to_owned();
+        if !configured_ws.is_empty() {
+            match CdpClient::connect(&configured_ws, connect_timeout).await {
+                Ok(client) => {
+                    self.active_ws_url = Some(configured_ws);
+                    self.client = Some(client.clone());
+                    return Ok(client);
+                }
+                Err(connect_error) => {
+                    if !self.config.auto_launch {
+                        return Err(connect_error);
+                    }
+                    let managed_ws = self.ensure_managed_browser().await?;
+                    let client = CdpClient::connect(&managed_ws, connect_timeout).await?;
+                    self.active_ws_url = Some(managed_ws);
+                    self.client = Some(client.clone());
+                    return Ok(client);
+                }
             }
         }
 
-        let target_ws = new_ws_url.unwrap_or(&self.config.cdp_ws_url);
-        let client = CdpClient::connect(
-            target_ws,
-            Duration::from_millis(self.config.command_timeout_ms),
-        )
-        .await?;
-        // Only now, so that a wrong address does not replace a connection that works.
-        if let Some(ws_url) = new_ws_url {
-            ws_url.clone_into(&mut self.config.cdp_ws_url);
+        if !self.config.auto_launch {
+            return Err(BrowserError::CdpTransport(
+                "no CDP WebSocket URL configured and managed browser auto_launch is disabled"
+                    .to_owned(),
+            ));
         }
+
+        let managed_ws = self.ensure_managed_browser().await?;
+        let client = CdpClient::connect(&managed_ws, connect_timeout).await?;
+        self.active_ws_url = Some(managed_ws);
         self.client = Some(client.clone());
         Ok(client)
     }
@@ -264,7 +292,10 @@ impl BrowserSupervisor {
 
         let tab = ManagedTab {
             name: tab_name.clone(),
-            cdp_ws_url: self.config.cdp_ws_url.clone(),
+            cdp_ws_url: self
+                .active_ws_url
+                .clone()
+                .unwrap_or_else(|| self.config.cdp_ws_url.clone()),
             target_id,
             session_id,
             url: "about:blank".to_owned(),
@@ -480,8 +511,21 @@ impl BrowserSupervisor {
                 tab.requests.popups(),
             )
         };
-        let client = if cdp_ws_url == self.config.cdp_ws_url {
-            self.ensure_client(None).await?
+        let is_current_browser = self.active_ws_url.as_deref() == Some(cdp_ws_url.as_str())
+            || cdp_ws_url == self.config.cdp_ws_url;
+        let client = if is_current_browser {
+            if let Some(existing) = self.client.as_ref().filter(|client| !client.is_closed()) {
+                existing.clone()
+            } else {
+                let connected = CdpClient::connect(
+                    &cdp_ws_url,
+                    Duration::from_millis(self.config.command_timeout_ms),
+                )
+                .await?;
+                self.active_ws_url = Some(cdp_ws_url.clone());
+                self.client = Some(connected.clone());
+                connected
+            }
         } else {
             let connected = CdpClient::connect(
                 &cdp_ws_url,
@@ -576,6 +620,7 @@ impl BrowserSupervisor {
                 if let Some(mut launcher) = self.managed_browser.take() {
                     drop(launcher.shutdown().await);
                     self.client = None;
+                    self.active_ws_url = None;
                 }
             }
         }
@@ -633,6 +678,7 @@ impl BrowserSupervisor {
     pub async fn shutdown(&mut self) -> Result<(), BrowserError> {
         let _ = self.close_all_tabs().await;
         self.client = None;
+        self.active_ws_url = None;
         if let Some(mut launcher) = self.managed_browser.take() {
             launcher.shutdown().await?;
         }

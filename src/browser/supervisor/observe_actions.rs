@@ -14,7 +14,10 @@ use crate::{
     aria_diff::{AriaSnapshotDiffResult, aria_snapshot_baseline_key, diff_aria_snapshot},
     browser::tab::normalize_tab_name,
     error::BrowserError,
-    selectors::{BrowserSelector, ISOLATED_CONTAINS_TEXT_FN, parse_browser_selector},
+    selectors::{
+        BrowserSelector, ISOLATED_CONTAINS_TEXT_FN, ISOLATED_NODE_CONTAINS_TEXT_FN,
+        parse_browser_selector,
+    },
 };
 
 /// Default timeout for `wait_for_selector` and `wait_for_text` (5 seconds).
@@ -143,6 +146,12 @@ impl BrowserSupervisor {
                 "`wait_for_text` requires non-empty `text`".to_owned(),
             ));
         }
+        let parsed_scope = options
+            .selector
+            .as_deref()
+            .map(parse_browser_selector)
+            .transpose()?;
+
         let budget_ms = options
             .timeout_ms
             .unwrap_or(DEFAULT_WAIT_TIMEOUT_MS)
@@ -152,37 +161,99 @@ impl BrowserSupervisor {
         let started = Instant::now();
         let deadline = started + Duration::from_millis(budget_ms);
 
-        let want_present = matches!(
-            options.state,
-            WaitSelectorState::Attached | WaitSelectorState::Visible
-        );
-        let query = json!({
-            "text": text,
-            "exact": options.exact,
-            "scopeCss": options.selector,
-        });
+        let scope_query = match &parsed_scope {
+            Some(BrowserSelector::AriaRef { .. }) => None,
+            Some(rich) => Some(json!({
+                "text": text,
+                "exact": options.exact,
+                "scopeSelector": serde_json::to_value(rich).map_err(|error| {
+                    BrowserError::InvalidArgument(format!("invalid scope selector: {error}"))
+                })?,
+            })),
+            None => Some(json!({
+                "text": text,
+                "exact": options.exact,
+                "scopeSelector": Value::Null,
+            })),
+        };
 
         loop {
-            let reply = access
-                .client
-                .call_in_isolated_world(
-                    access.session_id.as_deref(),
-                    ISOLATED_CONTAINS_TEXT_FN,
-                    vec![query.clone()],
-                    true,
-                )
-                .await?;
+            let (found, visible) =
+                if let Some(BrowserSelector::AriaRef { aria_ref }) = &parsed_scope {
+                    let target = self
+                        .tabs
+                        .get(&tab_name)
+                        .and_then(|tab| tab.aria_refs.get(aria_ref))
+                        .cloned()
+                        .ok_or_else(|| BrowserError::StaleAriaRef {
+                            aria_ref: aria_ref.clone(),
+                        })?;
+                    if let Some(bid) = target.backend_node_id {
+                        let reply = access
+                            .client
+                            .call_function_on_backend_node(
+                                access.session_id.as_deref(),
+                                bid,
+                                ISOLATED_NODE_CONTAINS_TEXT_FN,
+                                vec![json!({ "text": text, "exact": options.exact })],
+                                true,
+                            )
+                            .await?;
+                        let attached = reply
+                            .pointer("/result/value/found")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let vis = reply
+                            .pointer("/result/value/visible")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(attached);
+                        (attached, vis)
+                    } else {
+                        let needle = text.trim();
+                        let hay = target.value.as_deref().unwrap_or(target.name.as_str());
+                        let matched = if options.exact {
+                            hay.trim() == needle
+                        } else {
+                            hay.to_ascii_lowercase()
+                                .contains(&needle.to_ascii_lowercase())
+                        };
+                        (matched, matched && target.bounds.is_some())
+                    }
+                } else {
+                    let reply = access
+                        .client
+                        .call_in_isolated_world(
+                            access.session_id.as_deref(),
+                            ISOLATED_CONTAINS_TEXT_FN,
+                            vec![scope_query.clone().unwrap_or(Value::Null)],
+                            true,
+                        )
+                        .await?;
+                    let attached = reply
+                        .pointer("/result/value/found")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let vis = reply
+                        .pointer("/result/value/visible")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(attached);
+                    (attached, vis)
+                };
+
             self.check_page_origin(&tab_name, granted_caps, &mut access)
                 .await?;
-            let found = reply
-                .pointer("/result/value/found")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            if found == want_present {
+            let satisfied = match options.state {
+                WaitSelectorState::Attached => found,
+                WaitSelectorState::Visible => visible,
+                WaitSelectorState::Hidden => !visible,
+                WaitSelectorState::Detached => !found,
+            };
+            if satisfied {
                 return Ok(json!({
                     "tab": tab_name,
                     "text": text,
                     "found": found,
+                    "visible": visible,
                     "state": options.state,
                     "elapsed_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
                 }));

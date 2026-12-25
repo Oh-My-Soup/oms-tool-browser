@@ -25,8 +25,8 @@ use oms_sdk::{
 use oms_tool_browser::{
     BROWSER_EVAL_CAPABILITY_HANDLE, BROWSER_EVALUATE_TOOL_ID, BROWSER_NAV_CAPABILITY_HANDLE,
     BROWSER_TOOL_ID, BrowserEvaluateTool, BrowserMode, BrowserSecurityPolicy, BrowserSupervisor,
-    BrowserTool, BrowserToolConfig, MAX_EVAL_EXPRESSION_BYTES, ManagedBrowserLaunchConfig,
-    ManagedBrowserLauncher, REDACTED_VALUE,
+    BrowserTool, BrowserToolConfig, MAX_EVAL_EXPRESSION_BYTES, MAX_STORAGE_STATE_FILE_BYTES,
+    MAX_STORAGE_VALUE_BYTES, ManagedBrowserLaunchConfig, ManagedBrowserLauncher, REDACTED_VALUE,
 };
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -118,6 +118,7 @@ struct RichMockState {
     selector_poll_count: usize,
     text_ready_after_polls: usize,
     text_poll_count: usize,
+    last_text_query: Option<Value>,
     local_storage: Vec<Value>,
     session_storage: Vec<Value>,
     trace_chunks: Vec<Value>,
@@ -297,11 +298,12 @@ impl RichMockServer {
                                             >= guard.selector_ready_after_polls;
                                         let spec = &params["arguments"][0]["value"];
                                         if ready && spec["css"] != "#never-exists" {
+                                            let is_hidden = spec["css"] == "#hidden-element";
                                             json!({
                                                 "result": {
                                                     "value": {
                                                         "found": true,
-                                                        "visible": true,
+                                                        "visible": !is_hidden,
                                                         "tag": "button",
                                                         "role": "button",
                                                         "name": "Pay",
@@ -315,16 +317,26 @@ impl RichMockServer {
                                         } else {
                                             json!({ "result": { "value": { "found": false } } })
                                         }
-                                    } else if decl.contains("scopeCss") {
-                                        // ISOLATED_CONTAINS_TEXT_FN
+                                    } else if decl.contains("scopeSelector")
+                                        || decl.contains("checkNodeText")
+                                    {
+                                        // ISOLATED_CONTAINS_TEXT_FN / ISOLATED_NODE_CONTAINS_TEXT_FN
                                         guard.text_poll_count += 1;
-                                        let want_text = params["arguments"][0]["value"]["text"]
-                                            .as_str()
-                                            .unwrap_or("");
+                                        let query_arg = params["arguments"][0]["value"].clone();
+                                        let want_text =
+                                            query_arg["text"].as_str().unwrap_or("").to_owned();
+                                        guard.last_text_query = Some(query_arg);
                                         let ready = guard.text_poll_count
                                             >= guard.text_ready_after_polls
                                             && want_text != "NEVER_APPEARS";
-                                        json!({ "result": { "value": { "found": ready } } })
+                                        json!({
+                                            "result": {
+                                                "value": {
+                                                    "found": ready,
+                                                    "visible": ready
+                                                }
+                                            }
+                                        })
                                     } else if decl.contains("select") && decl.contains("options") {
                                         // ISOLATED_SELECT_OPTION_FN
                                         let crit = &params["arguments"][0]["value"];
@@ -1776,4 +1788,374 @@ async fn browser_evaluate_tool_enforces_explicit_capability_grant_and_bounds_res
         .await
         .expect_err("oversized expression must be rejected");
     assert!(matches!(oversized_err, SdkError::InvalidArgument(_)));
+}
+
+#[tokio::test]
+async fn cookies_and_storage_state_reject_include_values_and_enforce_policy_and_size_bounds() {
+    let server = RichMockServer::start().await;
+    let workspace = make_temp_dir("cookie-storage-hardening");
+    let tool = BrowserTool::new(
+        BrowserToolConfig::new(&server.ws_url)
+            .with_workspace_root(&workspace)
+            .with_policy(
+                BrowserSecurityPolicy::new()
+                    .with_allowed_origin("https://portal.example.com")
+                    .expect("origin"),
+            ),
+    );
+    let caps = portal_caps();
+
+    tool.execute(
+        make_invocation(
+            1,
+            BROWSER_TOOL_ID,
+            json!({ "action": "open", "url": "https://portal.example.com/dashboard" }),
+            caps.clone(),
+        ),
+        make_ctx(1),
+    )
+    .await
+    .expect("open");
+
+    // 1. Caller-supplied `include_values: true` is rejected on both cookies and storage_state.
+    let cookie_leak_attempt = tool
+        .execute(
+            make_invocation(
+                2,
+                BROWSER_TOOL_ID,
+                json!({ "action": "cookies", "operation": "get", "include_values": true }),
+                caps.clone(),
+            ),
+            make_ctx(2),
+        )
+        .await
+        .expect_err("include_values must be rejected on cookies");
+    assert!(matches!(cookie_leak_attempt, SdkError::InvalidArgument(_)));
+
+    let storage_leak_attempt = tool
+        .execute(
+            make_invocation(
+                3,
+                BROWSER_TOOL_ID,
+                json!({ "action": "storage_state", "operation": "export", "include_values": true }),
+                caps.clone(),
+            ),
+            make_ctx(3),
+        )
+        .await
+        .expect_err("include_values must be rejected on storage_state");
+    assert!(matches!(storage_leak_attempt, SdkError::InvalidArgument(_)));
+
+    // 2. Cookie policy blocks url+wildcard domain, mismatched domain, and https + secure=false.
+    for (call_id, cookie) in [
+        (
+            4,
+            json!({
+                "name": "hijack",
+                "value": "v",
+                "url": "https://portal.example.com/",
+                "domain": ".example.com",
+                "secure": true
+            }),
+        ),
+        (
+            5,
+            json!({
+                "name": "hijack",
+                "value": "v",
+                "url": "https://portal.example.com/",
+                "domain": ".evil.example.net",
+                "secure": true
+            }),
+        ),
+        (
+            6,
+            json!({
+                "name": "downgrade",
+                "value": "v",
+                "url": "https://portal.example.com/",
+                "secure": false
+            }),
+        ),
+    ] {
+        let err = tool
+            .execute(
+                make_invocation(
+                    call_id,
+                    BROWSER_TOOL_ID,
+                    json!({ "action": "cookies", "operation": "set", "cookies": [cookie] }),
+                    caps.clone(),
+                ),
+                make_ctx(call_id),
+            )
+            .await
+            .expect_err("cookie policy bypass must fail closed");
+        assert!(matches!(err, SdkError::CapabilityDenied(_)), "got {err:?}");
+    }
+
+    // 3. Oversized inline storage_state value fails closed without leaking secret value.
+    let oversized_value = format!("TOPSECRET-{}", "z".repeat(MAX_STORAGE_VALUE_BYTES));
+    let oversized_inline = tool
+        .execute(
+            make_invocation(
+                7,
+                BROWSER_TOOL_ID,
+                json!({
+                    "action": "storage_state",
+                    "operation": "import",
+                    "storage_state": {
+                        "cookies": [],
+                        "origins": [{
+                            "origin": "https://portal.example.com",
+                            "local_storage": [{ "name": "k", "value": oversized_value }],
+                            "session_storage": []
+                        }]
+                    }
+                }),
+                caps.clone(),
+            ),
+            make_ctx(7),
+        )
+        .await
+        .expect_err("oversized storage value must fail closed");
+    assert!(matches!(oversized_inline, SdkError::InvalidArgument(_)));
+    assert!(!oversized_inline.to_string().contains("TOPSECRET-"));
+
+    // 4. Oversized storage_state file on disk fails closed before JSON deserialization.
+    let huge_file = workspace.join("exports/huge-state.json");
+    fs::create_dir_all(huge_file.parent().expect("parent")).expect("mkdir");
+    fs::write(&huge_file, vec![b' '; MAX_STORAGE_STATE_FILE_BYTES + 16]).expect("write huge");
+    let oversized_file_err = tool
+        .execute(
+            make_invocation(
+                8,
+                BROWSER_TOOL_ID,
+                json!({
+                    "action": "storage_state",
+                    "operation": "import",
+                    "path": "exports/huge-state.json"
+                }),
+                caps,
+            ),
+            make_ctx(8),
+        )
+        .await
+        .expect_err("oversized storage_state file must be rejected before JSON parse");
+    assert!(matches!(oversized_file_err, SdkError::InvalidArgument(_)));
+
+    drop(fs::remove_dir_all(&workspace));
+}
+
+#[tokio::test]
+async fn hidden_rich_targets_fail_closed_and_wait_for_text_validates_rich_scopes() {
+    let server = RichMockServer::start().await;
+    let tool = BrowserTool::new(
+        BrowserToolConfig::new(&server.ws_url).with_policy(
+            BrowserSecurityPolicy::new()
+                .with_allowed_origin("https://portal.example.com")
+                .expect("origin"),
+        ),
+    );
+    let caps = portal_caps();
+
+    tool.execute(
+        make_invocation(
+            1,
+            BROWSER_TOOL_ID,
+            json!({ "action": "open", "url": "https://portal.example.com/form" }),
+            caps.clone(),
+        ),
+        make_ctx(1),
+    )
+    .await
+    .expect("open");
+
+    // 1. Clicking, hovering, filling, or screenshotting an invisible (`visible: false`) element fails.
+    for (call_id, args) in [
+        (
+            2,
+            json!({ "action": "click", "selector": "#hidden-element" }),
+        ),
+        (
+            3,
+            json!({ "action": "hover", "selector": "#hidden-element" }),
+        ),
+        (
+            4,
+            json!({ "action": "fill", "selector": "#hidden-element", "value": "abc" }),
+        ),
+        (
+            5,
+            json!({ "action": "screenshot", "selector": "#hidden-element" }),
+        ),
+    ] {
+        let err = tool
+            .execute(
+                make_invocation(call_id, BROWSER_TOOL_ID, args, caps.clone()),
+                make_ctx(call_id),
+            )
+            .await
+            .expect_err("invisible rich selector target must fail closed");
+        assert!(matches!(err, SdkError::InvalidArgument(_)), "got {err:?}");
+    }
+
+    // 2. wait_for_text validates selector syntax and serializes rich iframe/role scopes cleanly.
+    let bad_scope = tool
+        .execute(
+            make_invocation(
+                6,
+                BROWSER_TOOL_ID,
+                json!({
+                    "action": "wait_for_text",
+                    "text": "Ready",
+                    "selector": "iframe#box >> e1",
+                    "timeout_ms": 200
+                }),
+                caps.clone(),
+            ),
+            make_ctx(6),
+        )
+        .await
+        .expect_err("AriaRef inside iframe chain must be rejected by wait_for_text");
+    assert!(matches!(bad_scope, SdkError::InvalidArgument(_)));
+
+    tool.execute(
+        make_invocation(
+            7,
+            BROWSER_TOOL_ID,
+            json!({
+                "action": "wait_for_text",
+                "text": "Pay Now",
+                "selector": "iframe#checkout >> role=button[name=\"Pay\"]",
+                "timeout_ms": 500
+            }),
+            caps,
+        ),
+        make_ctx(7),
+    )
+    .await
+    .expect("wait_for_text with rich iframe+role scope must succeed");
+
+    let recorded = server
+        .state
+        .lock()
+        .expect("lock")
+        .last_text_query
+        .clone()
+        .expect("recorded text query");
+    assert_eq!(recorded["scopeSelector"]["kind"], "iframe_chain");
+    assert_eq!(
+        recorded["scopeSelector"]["frames"][0]["css"],
+        "iframe#checkout"
+    );
+    assert_eq!(recorded["scopeSelector"]["target"]["kind"], "role");
+    assert_eq!(recorded["scopeSelector"]["target"]["role"], "button");
+}
+
+#[tokio::test]
+async fn supervisor_respects_explicit_auto_launch_false_and_attempts_explicit_cdp_url_first() {
+    // 1. Explicit auto_launch(false) with empty cdp_ws_url MUST NOT spawn a browser.
+    let mut disabled = BrowserSupervisor::new(BrowserToolConfig::managed().with_auto_launch(false));
+    let err = disabled
+        .open_tab(Some("main"), None, None, None, &[])
+        .await
+        .expect_err("empty cdp_ws_url with auto_launch(false) must fail without spawning");
+    assert!(matches!(
+        err,
+        oms_tool_browser::BrowserError::CdpTransport(_)
+    ));
+    assert!(disabled.managed_browser_ws_url().is_none());
+
+    // 2. Explicit live cdp_ws_url + auto_launch(true) connects to explicit URL first without spawning.
+    let server = RichMockServer::start().await;
+    let mut prefer_explicit = BrowserSupervisor::new(
+        BrowserToolConfig::new(&server.ws_url)
+            .with_auto_launch(true)
+            .with_policy(
+                BrowserSecurityPolicy::new()
+                    .with_allowed_origin("https://portal.example.com")
+                    .expect("origin"),
+            ),
+    );
+    let summary = prefer_explicit
+        .open_tab(
+            Some("main"),
+            Some("https://portal.example.com/ok"),
+            None,
+            None,
+            &[],
+        )
+        .await
+        .expect("explicit live cdp_ws_url must be used before auto_launch");
+    assert_eq!(summary.url, "https://portal.example.com/ok");
+    assert!(prefer_explicit.managed_browser_ws_url().is_none());
+    assert_eq!(prefer_explicit.config().cdp_ws_url, server.ws_url);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn supervisor_falls_back_to_managed_launch_when_explicit_cdp_url_is_unreachable_without_overwriting_config()
+ {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let server = RichMockServer::start().await;
+    let temp_root = make_temp_dir("fallback-launch");
+    let fake_chrome = temp_root.join("fake-chromium.sh");
+    fs::write(
+        &fake_chrome,
+        format!(
+            "#!/bin/sh\n\
+             printf 'DevTools listening on {ws}\\n' >&2\n\
+             exec tail -f /dev/null\n",
+            ws = server.ws_url,
+        ),
+    )
+    .expect("write fake chrome");
+    fs::set_permissions(&fake_chrome, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    // Pick a closed ephemeral loopback port for the unreachable explicit URL.
+    let dead_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let dead_port = dead_listener.local_addr().expect("addr").port();
+    drop(dead_listener);
+    let dead_ws = format!("ws://127.0.0.1:{dead_port}/devtools/browser/dead");
+
+    let mut supervisor = BrowserSupervisor::new(
+        BrowserToolConfig::new(&dead_ws)
+            .with_auto_launch(true)
+            .with_launch_config(
+                ManagedBrowserLaunchConfig::default()
+                    .with_executable_path(&fake_chrome)
+                    .with_user_data_dir_root(&temp_root)
+                    .with_startup_timeout_ms(5_000),
+            )
+            .with_policy(
+                BrowserSecurityPolicy::new()
+                    .with_allowed_origin("https://portal.example.com")
+                    .expect("origin"),
+            ),
+    );
+
+    let summary = supervisor
+        .open_tab(
+            Some("main"),
+            Some("https://portal.example.com/fallback"),
+            None,
+            None,
+            &[],
+        )
+        .await
+        .expect("fallback managed launch must succeed when explicit URL is unreachable");
+    assert_eq!(summary.url, "https://portal.example.com/fallback");
+    assert_eq!(
+        supervisor.managed_browser_ws_url(),
+        Some(server.ws_url.as_str())
+    );
+    assert_eq!(
+        supervisor.config().cdp_ws_url,
+        dead_ws,
+        "fallback launch must not overwrite configured explicit cdp_ws_url"
+    );
+
+    supervisor.shutdown().await.expect("shutdown");
+    drop(fs::remove_dir_all(&temp_root));
 }
