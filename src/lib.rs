@@ -20,8 +20,9 @@
 //!   (`browser-eval`, `SchedulingClass::Exec` + `ApprovalSeverity::High`, `R13`) with bounded result
 //!   serialization (`CS-37`).
 //! - File uploads, screenshot saves, HAR/trace exports, and browser downloads are strictly confined
-//!   inside configured workspace/download roots (`CS-34`), and sensitive cookie/header values are
-//!   redacted in `Debug`, `Display`, logs, and HAR exports (`CS-54`, `CS-56`).
+//!   inside configured workspace/download roots (`CS-34`), and need an `FsRead` or `FsWrite` right
+//!   for the workspace files they name. Sensitive cookie/header values are redacted in `Debug`,
+//!   `Display`, logs, and HAR exports (`CS-54`, `CS-56`).
 
 #![forbid(unsafe_code)]
 
@@ -60,9 +61,9 @@ pub use browser::{
     BrowserSupervisor, BrowserTool, BrowserToolConfig, BrowserViewport,
     COORDINATE_SAFE_VIEWPORT_HEIGHT, COORDINATE_SAFE_VIEWPORT_WIDTH, DEFAULT_CDP_TIMEOUT_MS,
     DEFAULT_NAVIGATION_WAIT_MS, DEFAULT_TAB_NAME, DEFAULT_WAIT_TIMEOUT_MS, DragTarget,
-    MAX_EVAL_EXPRESSION_BYTES, MAX_EVAL_RESULT_BYTES, MAX_WAIT_TIMEOUT_MS, ManagedTabSummary,
-    ModeChangeOutcome, OMS_BROWSER_CDP_URL_ENV, ScreenshotCaptureOptions, SelectOptionCriteria,
-    WaitSelectorState, WaitTextOptions,
+    ImageBlobRecorder, MAX_EVAL_EXPRESSION_BYTES, MAX_EVAL_RESULT_BYTES, MAX_WAIT_TIMEOUT_MS,
+    ManagedTabSummary, ModeChangeOutcome, OMS_BROWSER_CDP_URL_ENV, ScreenshotCaptureOptions,
+    SelectOptionCriteria, WaitSelectorState, WaitTextOptions,
 };
 pub use cdp::{
     CdpClient, CdpEvalResult, CdpEvent, CdpRemoteObject, CdpTargetInfo, DispatchKeyEventParams,

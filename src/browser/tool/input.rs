@@ -78,6 +78,8 @@ pub(super) struct BrowserToolInput {
     #[serde(default)]
     pub(super) save_path: Option<String>,
     #[serde(default)]
+    pub(super) overwrite: Option<bool>,
+    #[serde(default)]
     pub(super) key: Option<String>,
     #[serde(default)]
     pub(super) expression: Option<String>,
@@ -174,6 +176,33 @@ impl BrowserToolInput {
 
     pub(super) fn effective_save_path(&self) -> Option<&str> {
         self.save_path.as_deref().or(self.path.as_deref())
+    }
+
+    /// The local files of `upload_file`.
+    pub(super) fn upload_paths(&self) -> &[String] {
+        match (&self.files, &self.path) {
+            (Some(list), _) => list,
+            (None, Some(single)) => std::slice::from_ref(single),
+            (None, None) => &[],
+        }
+    }
+
+    /// The operation of `downloads`. A path without one means `set_dir`.
+    pub(super) fn downloads_operation(&self) -> String {
+        let default = if self.effective_save_path().is_some() {
+            "set_dir"
+        } else {
+            "list"
+        };
+        self.operation
+            .as_deref()
+            .unwrap_or(default)
+            .trim()
+            .to_ascii_lowercase()
+    }
+
+    pub(super) fn sets_download_dir(&self) -> bool {
+        matches!(self.downloads_operation().as_str(), "set_dir" | "configure")
     }
 
     pub(super) fn select_option_criteria(&self) -> SelectOptionCriteria {
@@ -371,6 +400,10 @@ pub(super) fn browser_tool_input_schema() -> Value {
         (
             "rules",
             json!({ "type": "array", "items": { "type": "string" } }),
+        ),
+        (
+            "overwrite",
+            json!({ "type": "boolean", "description": "Replace an existing file when saving a screenshot, HAR or trace (default false)." }),
         ),
     ] {
         properties.insert(key.to_owned(), schema);

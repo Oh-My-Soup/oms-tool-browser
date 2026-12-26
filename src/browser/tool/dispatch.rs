@@ -2,14 +2,16 @@
 
 use std::fmt::Write as _;
 
-use oms_contracts::{CapabilitySpec, ContentBlock, ToolOutput};
+use oms_contracts::{CapabilitySpec, ContentBlock, ToolArtifact, ToolOutput};
 use oms_sdk::SdkError;
 use serde_json::{Value, json};
 
 use super::{
     BrowserTool,
     evaluate::{MAX_EVAL_RESULT_BYTES, evaluation_output},
+    file_access::{authorize_files, file_capabilities},
     input::BrowserToolInput,
+    render::{a11y_text, console_text, network_text, tabs_text},
     reported_refs,
     state_dispatch::{
         run_cookies_action, run_dialog_action, run_downloads_action, run_snapshot_diff,
@@ -19,7 +21,7 @@ use super::{
 use crate::{
     aria::AriaSnapshotOptions,
     browser::supervisor::{
-        DragTarget, ScreenshotCaptureOptions, WaitSelectorState, WaitTextOptions,
+        BrowserScreenshot, DragTarget, ScreenshotCaptureOptions, WaitSelectorState, WaitTextOptions,
     },
     emulation::EmulationOptions,
     policy::BrowserActionKind,
@@ -33,6 +35,8 @@ impl BrowserTool {
         granted: &[CapabilitySpec],
     ) -> Result<ToolOutput, SdkError> {
         let mut sup = self.supervisor.lock().await;
+        let files = file_capabilities(input, sup.downloads_in_workspace())?;
+        authorize_files(&files, granted)?;
         match input.action {
             BrowserActionKind::Open => {
                 let summary = sup
@@ -340,17 +344,14 @@ impl BrowserTool {
                         "`upload_file` requires `selector` or `ref`".to_owned(),
                     )
                 })?;
-                let files: Vec<String> = match (&input.files, &input.path) {
-                    (Some(list), _) => list.clone(),
-                    (None, Some(single)) => vec![single.clone()],
-                    (None, None) => {
-                        return Err(SdkError::InvalidArgument(
-                            "`upload_file` requires `files` or `path`".to_owned(),
-                        ));
-                    }
-                };
+                let files = input.upload_paths();
+                if files.is_empty() {
+                    return Err(SdkError::InvalidArgument(
+                        "`upload_file` requires `files` or `path`".to_owned(),
+                    ));
+                }
                 let res = sup
-                    .upload_file(input.name.as_deref(), target, &files, granted)
+                    .upload_file(input.name.as_deref(), target, files, granted)
                     .await?;
                 Ok(ToolOutput {
                     content_blocks: vec![ContentBlock::Text {
@@ -435,6 +436,7 @@ impl BrowserTool {
                     full_page: input.full_page.unwrap_or(false),
                     quality: input.quality,
                     save_path: input.effective_save_path().map(str::to_owned),
+                    overwrite: input.overwrite.unwrap_or(false),
                     diff: diff_enabled,
                     diff_threshold: input.diff_threshold.unwrap_or(0.0),
                 };
@@ -464,14 +466,18 @@ impl BrowserTool {
                     .is_err()
                     {}
                 }
-                let image_block = shot.to_content_block();
-                let artifact = shot.to_tool_artifact();
-                let details = serde_json::to_value(&shot).unwrap_or(Value::Null);
+                let image = self.record_image(&shot)?;
+                if image.is_none() {
+                    text.push_str("\nThe image is not shown, because this session does not store images. Use `save_path` to keep it as a file.");
+                }
+                let (image_block, artifact) = image.unzip();
+                let mut content_blocks = vec![ContentBlock::Text { text }];
+                content_blocks.extend(image_block);
                 Ok(ToolOutput {
-                    content_blocks: vec![ContentBlock::Text { text }, image_block],
-                    details_json: details,
+                    content_blocks,
+                    details_json: serde_json::to_value(&shot).unwrap_or(Value::Null),
                     is_error: false,
-                    artifacts: vec![artifact],
+                    artifacts: artifact.into_iter().collect(),
                 })
             }
 
@@ -485,14 +491,10 @@ impl BrowserTool {
                 let snap = sup
                     .console_messages(input.name.as_deref(), &query, granted)
                     .await?;
-                let text = format!(
-                    "Console entries: {} (next_seq={}, dropped={})",
-                    snap.entries.len(),
-                    snap.next_seq,
-                    snap.dropped_count
-                );
                 Ok(ToolOutput {
-                    content_blocks: vec![ContentBlock::Text { text }],
+                    content_blocks: vec![ContentBlock::Text {
+                        text: console_text(&snap),
+                    }],
                     details_json: serde_json::to_value(&snap).unwrap_or(Value::Null),
                     is_error: false,
                     artifacts: Vec::new(),
@@ -512,14 +514,10 @@ impl BrowserTool {
                 let snap = sup
                     .network_requests(input.name.as_deref(), &query, granted)
                     .await?;
-                let text = format!(
-                    "Network requests: {} (next_seq={}, dropped={})",
-                    snap.entries.len(),
-                    snap.next_seq,
-                    snap.dropped_count
-                );
                 Ok(ToolOutput {
-                    content_blocks: vec![ContentBlock::Text { text }],
+                    content_blocks: vec![ContentBlock::Text {
+                        text: network_text(&snap),
+                    }],
                     details_json: serde_json::to_value(&snap).unwrap_or(Value::Null),
                     is_error: false,
                     artifacts: Vec::new(),
@@ -531,15 +529,17 @@ impl BrowserTool {
                     .export_har(
                         input.name.as_deref(),
                         input.effective_save_path(),
+                        input.overwrite.unwrap_or(false),
                         input.limit,
                         granted,
                     )
                     .await?;
                 let count = res.get("entry_count").and_then(Value::as_u64).unwrap_or(0);
+                let saved = saved_file_text(res.get("saved_path").and_then(Value::as_str));
                 Ok(ToolOutput {
                     content_blocks: vec![ContentBlock::Text {
                         text: format!(
-                            "Exported HAR 1.2 log with {count} entries (sensitive headers redacted)"
+                            "Exported HAR 1.2 log with {count} entries (sensitive headers redacted){saved}"
                         ),
                     }],
                     details_json: res,
@@ -603,11 +603,19 @@ impl BrowserTool {
 
             BrowserActionKind::TraceStop => {
                 let report = sup
-                    .trace_stop(input.name.as_deref(), input.effective_save_path(), granted)
+                    .trace_stop(
+                        input.name.as_deref(),
+                        input.effective_save_path(),
+                        input.overwrite.unwrap_or(false),
+                        granted,
+                    )
                     .await?;
                 let text = format!(
-                    "Stopped CDP trace: {} event(s), {} bytes (truncated={})",
-                    report.event_count, report.byte_size, report.truncated
+                    "Stopped CDP trace: {} event(s), {} bytes (truncated={}){}",
+                    report.event_count,
+                    report.byte_size,
+                    report.truncated,
+                    saved_file_text(report.saved_path.as_deref())
                 );
                 Ok(ToolOutput {
                     content_blocks: vec![ContentBlock::Text { text }],
@@ -621,9 +629,10 @@ impl BrowserTool {
                 let report = sup
                     .a11y_audit(input.name.as_deref(), input.rules.as_deref(), granted)
                     .await?;
-                let summary = report.summary.clone();
                 Ok(ToolOutput {
-                    content_blocks: vec![ContentBlock::Text { text: summary }],
+                    content_blocks: vec![ContentBlock::Text {
+                        text: a11y_text(&report),
+                    }],
                     details_json: serde_json::to_value(&report).unwrap_or(Value::Null),
                     is_error: false,
                     artifacts: Vec::new(),
@@ -632,13 +641,10 @@ impl BrowserTool {
 
             BrowserActionKind::Tabs => {
                 let (managed, targets) = sup.list_tabs().await?;
-                let text = format!(
-                    "Managed tabs: {} (CDP targets: {})",
-                    managed.len(),
-                    targets.len()
-                );
                 Ok(ToolOutput {
-                    content_blocks: vec![ContentBlock::Text { text }],
+                    content_blocks: vec![ContentBlock::Text {
+                        text: tabs_text(&managed, targets.len()),
+                    }],
                     details_json: json!({
                         "mode": sup.mode(),
                         "managed_tabs": managed,
@@ -688,6 +694,27 @@ impl BrowserTool {
             }
         }
     }
+
+    /// Hand a screenshot to the host. A reference to an image that nobody stored would lead to
+    /// nothing, so there is none without a recorder.
+    fn record_image(
+        &self,
+        shot: &BrowserScreenshot,
+    ) -> Result<Option<(ContentBlock, ToolArtifact)>, SdkError> {
+        let Some(record) = &self.image_blob_recorder else {
+            return Ok(None);
+        };
+        record(&shot.blob_ref, &shot.media_type, &shot.bytes)?;
+        Ok(Some((shot.to_content_block(), shot.to_tool_artifact())))
+    }
+}
+
+/// Where a file went that is too large for the text of a result.
+fn saved_file_text(saved_path: Option<&str>) -> String {
+    saved_path.map_or_else(
+        || ". It was not saved: pass `save_path` to get it as a file".to_owned(),
+        |path| format!(", saved={path}"),
+    )
 }
 
 fn parse_xy_pair(

@@ -68,11 +68,13 @@ pub struct BrowserToolConfig {
     /// HAR exports, and trace files (`CS-34`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_root: Option<PathBuf>,
-    /// Dedicated confined directory for browser downloads (`None` falls back to `workspace_root`).
+    /// Dedicated confined directory for browser downloads (`None` falls back to `workspace_root`),
+    /// created if it is missing. Only a browser that this tool started uses it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub download_dir: Option<PathBuf>,
     /// Dedicated private directory (`0o700` dir / `0o600` files on Unix) outside `workspace_root`
     /// and outside any git repository for persisting raw `storage_state` session credentials.
+    /// Created if it is missing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage_state_dir: Option<PathBuf>,
 }

@@ -43,6 +43,9 @@ pub struct ScreenshotCaptureOptions {
     pub quality: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub save_path: Option<String>,
+    /// Replace a file that already exists at `save_path`.
+    #[serde(default)]
+    pub overwrite: bool,
     #[serde(default)]
     pub diff: bool,
     #[serde(default)]
@@ -593,7 +596,8 @@ impl BrowserSupervisor {
 
         let saved_path = if let Some(save_rel) = options.save_path.as_deref() {
             let root = self.workspace_root()?;
-            let written = write_confined_bytes(root, save_rel, &image_ref.bytes)?;
+            let written =
+                write_confined_bytes(root, save_rel, &image_ref.bytes, options.overwrite)?;
             Some(written.display().to_string())
         } else {
             None

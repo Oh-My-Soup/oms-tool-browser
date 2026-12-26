@@ -2,18 +2,21 @@
 
 mod dispatch;
 mod evaluate;
+mod file_access;
 mod input;
+mod render;
 mod state_dispatch;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fmt,
     future::Future,
     sync::Arc,
 };
 
 use async_trait::async_trait;
 use oms_contracts::{
-    ApprovalSeverity, CapabilitySpec, ConflictFootprint, MountMode, NetworkProtocol,
+    ApprovalSeverity, BlobRef, CapabilitySpec, ConflictFootprint, MountMode, NetworkProtocol,
     RedirectPolicy, ResourceHandleId, SchedulingClass, SecretHandleId, SpeculationClass,
     ToolDescriptor, ToolInvocation, ToolOutput,
 };
@@ -22,7 +25,10 @@ use serde_json::Value;
 use tokio::sync::Mutex;
 
 pub use self::evaluate::{BROWSER_EVALUATE_TOOL_ID, BrowserEvaluateTool, MAX_EVAL_RESULT_BYTES};
-use self::input::{browser_tool_input_schema, parse_browser_input};
+use self::{
+    file_access::{add_files, file_capabilities},
+    input::{BrowserToolInput, browser_tool_input_schema, parse_browser_input},
+};
 use crate::{
     aria::{AriaRefTarget, CompiledAriaSnapshot, MAX_PAGE_TEXT_BYTES},
     browser::{config::BrowserToolConfig, supervisor::BrowserSupervisor, tab::normalize_tab_name},
@@ -37,11 +43,32 @@ use crate::{
 /// Canonical tool identifier advertised by [`BrowserTool`].
 pub const BROWSER_TOOL_ID: &str = "browser";
 
+/// Host callback that stores a screenshot, so that the model can be shown the image of an
+/// [`oms_contracts::ContentBlock::ImageRef`].
+///
+/// Arguments: `(blob_ref, media_type, image_bytes)`.
+pub type ImageBlobRecorder =
+    Arc<dyn Fn(&BlobRef, &str, &[u8]) -> Result<(), SdkError> + Send + Sync>;
+
 /// Primary OMS Slot 3 Browser Tool (`tool_id = "browser"`).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct BrowserTool {
     supervisor: Arc<Mutex<BrowserSupervisor>>,
     default_cdp_ws_url: String,
+    image_blob_recorder: Option<ImageBlobRecorder>,
+}
+
+impl fmt::Debug for BrowserTool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BrowserTool")
+            .field("supervisor", &self.supervisor)
+            .field("default_cdp_ws_url", &self.default_cdp_ws_url)
+            .field(
+                "has_image_blob_recorder",
+                &self.image_blob_recorder.is_some(),
+            )
+            .finish()
+    }
 }
 
 impl BrowserTool {
@@ -51,6 +78,7 @@ impl BrowserTool {
         Self {
             supervisor: Arc::new(Mutex::new(BrowserSupervisor::new(config))),
             default_cdp_ws_url,
+            image_blob_recorder: None,
         }
     }
 
@@ -62,12 +90,30 @@ impl BrowserTool {
         Self {
             supervisor,
             default_cdp_ws_url: default_cdp_ws_url.into(),
+            image_blob_recorder: None,
         }
+    }
+
+    /// Attach an [`ImageBlobRecorder`] that gets every screenshot. Without one a screenshot can be
+    /// saved, but the result has no image.
+    pub fn with_image_blob_recorder(mut self, recorder: ImageBlobRecorder) -> Self {
+        self.image_blob_recorder = Some(recorder);
+        self
     }
 
     /// Borrow the underlying instance-scoped [`BrowserSupervisor`].
     pub fn supervisor(&self) -> &Arc<Mutex<BrowserSupervisor>> {
         &self.supervisor
+    }
+
+    /// Rights to workspace files that a call needs. While another call holds the supervisor it is
+    /// unknown where downloads go, so a call that sets their folder is then refused when it runs.
+    fn file_capabilities(&self, input: &BrowserToolInput) -> Result<Vec<CapabilitySpec>, SdkError> {
+        let downloads_in_workspace = self
+            .supervisor
+            .try_lock()
+            .is_ok_and(|supervisor| supervisor.downloads_in_workspace());
+        file_capabilities(input, downloads_in_workspace)
     }
 
     fn connection_capabilities(&self, cdp_ws_url: Option<&str>) -> Vec<CapabilitySpec> {
@@ -310,6 +356,7 @@ impl Tool for BrowserTool {
                 CallPage::ShownIn(input.name.as_deref()),
             )?),
         }
+        capabilities.extend(self.file_capabilities(&input)?);
         Ok(capabilities)
     }
 
@@ -320,7 +367,9 @@ impl Tool for BrowserTool {
             BrowserActionKind::Close => input.all.unwrap_or(false),
             _ => false,
         };
-        tab_footprint(input.name.as_deref(), all_tabs)
+        let mut footprint = tab_footprint(input.name.as_deref(), all_tabs)?;
+        add_files(&mut footprint, self.file_capabilities(&input).ok()?);
+        Some(footprint)
     }
 
     async fn execute(

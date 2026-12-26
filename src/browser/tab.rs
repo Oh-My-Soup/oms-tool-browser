@@ -128,6 +128,7 @@ impl ManagedTab {
 pub(super) struct PageAccess {
     pub(super) client: CdpClient,
     pub(super) session_id: Option<String>,
+    /// From [`CdpClient::subscribe_page_events`].
     pub(super) events: Receiver<CdpEvent>,
 }
 

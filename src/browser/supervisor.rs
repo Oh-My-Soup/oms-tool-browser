@@ -7,7 +7,6 @@ mod state_actions;
 
 use std::{
     collections::BTreeMap,
-    fs, io,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -33,7 +32,9 @@ use crate::{
     cdp::{CdpClient, CdpTargetInfo},
     error::BrowserError,
     launcher::ManagedBrowserLauncher,
-    path_confinement::{resolve_confined_directory, validate_private_storage_root},
+    path_confinement::{
+        create_private_directory, resolve_confined_directory, validate_private_storage_root,
+    },
     policy::{BrowserSecurityPolicy, NormalizedOrigin, is_loopback_relay_url},
     screenshot::ScreenshotDiffTracker,
 };
@@ -111,6 +112,12 @@ impl BrowserSupervisor {
             .map(ManagedBrowserLauncher::ws_url)
     }
 
+    /// Whether this supervisor started the browser at `ws_url`. In any other browser, settings that
+    /// go beyond a tab belong to the user.
+    pub(super) fn started_browser(&self, ws_url: &str) -> bool {
+        self.managed_browser_ws_url() == Some(ws_url)
+    }
+
     /// Configured workspace root used to confine uploads, screenshot saves, HAR, and trace exports.
     pub(super) fn workspace_root(&self) -> Result<&Path, BrowserError> {
         self.config.workspace_root.as_deref().ok_or_else(|| {
@@ -134,6 +141,11 @@ impl BrowserSupervisor {
             })
     }
 
+    /// Whether [`Self::download_root`] is the workspace.
+    pub(super) fn downloads_in_workspace(&self) -> bool {
+        self.config.download_dir.is_none() && self.config.workspace_root.is_some()
+    }
+
     /// Configured private root for raw `storage_state` credential files — MUST be explicitly
     /// configured, strictly disjoint from `workspace_root`, and outside any git repository.
     pub(super) fn storage_state_root(&self) -> Result<PathBuf, BrowserError> {
@@ -143,6 +155,7 @@ impl BrowserSupervisor {
                     .to_owned(),
             )
         })?;
+        create_private_directory(configured)?;
         validate_private_storage_root(configured, self.config.workspace_root.as_deref())
     }
 
@@ -288,17 +301,19 @@ impl BrowserSupervisor {
             })?;
         }
 
-        // Pre-validate configured download directory before opening any CDP target so an invalid
-        // or symlinked download root fails closed without leaking a browser tab. If a configured
-        // root does not exist yet on disk, leave `initial_download_dir` as `None` so
-        // `prepare_target` explicitly sends `Browser.setDownloadBehavior(behavior = "deny")`
-        // instead of breaking fresh workspaces or falling back to Chromium's OS `~/Downloads`.
+        let browser_url = self
+            .active_ws_url
+            .clone()
+            .unwrap_or_else(|| self.config.cdp_ws_url.clone());
+        // The setting for downloads applies to the whole browser, so that of the user is left alone.
+        let controls_downloads = self.started_browser(&browser_url);
+        // Checked before there is a target, so that an invalid folder does not leave a tab behind.
         let initial_download_dir = match self.config.download_dir.as_deref() {
-            Some(root) => match fs::symlink_metadata(root) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-                Ok(_) | Err(_) => Some(resolve_confined_directory(root, None)?),
-            },
-            None => None,
+            Some(root) if controls_downloads => {
+                create_private_directory(root)?;
+                Some(resolve_confined_directory(root, None)?)
+            }
+            _ => None,
         };
 
         let new_target = NewTarget {
@@ -311,19 +326,25 @@ impl BrowserSupervisor {
             safe_viewport,
             &self.config.policy,
             granted_caps,
-            initial_download_dir.as_deref(),
         )
         .await?;
+
+        if controls_downloads {
+            restrict_downloads(
+                &client,
+                session_id.as_deref(),
+                initial_download_dir.as_deref(),
+            )
+            .await?;
+        }
+
         let target_id = new_target.keep();
 
         let telemetry = TabTelemetry::spawn(&client, session_id.clone(), initial_download_dir);
 
         let tab = ManagedTab {
             name: tab_name.clone(),
-            cdp_ws_url: self
-                .active_ws_url
-                .clone()
-                .unwrap_or_else(|| self.config.cdp_ws_url.clone()),
+            cdp_ws_url: browser_url,
             target_id,
             session_id,
             url: "about:blank".to_owned(),
@@ -439,6 +460,22 @@ impl BrowserSupervisor {
         }
     }
 
+    /// The connection to the page of a tab, without a check of what the page shows.
+    pub(super) fn connect_page(&self, tab_name: &str) -> Result<PageAccess, BrowserError> {
+        let tab = self
+            .tabs
+            .get(tab_name)
+            .ok_or_else(|| BrowserError::TabNotFound {
+                tab_name: tab_name.to_owned(),
+            })?;
+        let client = tab.requests.client()?;
+        Ok(PageAccess {
+            events: client.subscribe_page_events(),
+            client,
+            session_id: tab.session_id.clone(),
+        })
+    }
+
     /// Start an operation on a page, after checking that its current document is allowed.
     ///
     /// Before returning anything read from the page, call [`Self::check_page_origin`] again: the
@@ -448,18 +485,7 @@ impl BrowserSupervisor {
         tab_name: &str,
         granted_caps: &[CapabilitySpec],
     ) -> Result<PageAccess, BrowserError> {
-        let tab = self
-            .tabs
-            .get(tab_name)
-            .ok_or_else(|| BrowserError::TabNotFound {
-                tab_name: tab_name.to_owned(),
-            })?;
-        let client = tab.requests.client()?;
-        let mut access = PageAccess {
-            events: client.subscribe_events(),
-            client,
-            session_id: tab.session_id.clone(),
-        };
+        let mut access = self.connect_page(tab_name)?;
         self.check_page_origin(tab_name, granted_caps, &mut access)
             .await?;
         Ok(access)
@@ -734,15 +760,14 @@ impl Drop for NewTarget<'_> {
     }
 }
 
-/// Attach to a new empty target, hold back its requests, enable telemetry domains, confine
-/// downloads, and set its size.
+/// Attach to a new empty target, hold back its requests, enable telemetry domains, and set its
+/// size.
 async fn prepare_target(
     client: &CdpClient,
     target_id: &str,
     viewport: BrowserViewport,
     policy: &BrowserSecurityPolicy,
     granted_caps: &[CapabilitySpec],
-    download_dir: Option<&Path>,
 ) -> Result<(Option<String>, RequestGuard), BrowserError> {
     let session_id = client.target_attach_to_target(target_id).await?;
     client.page_enable(session_id.as_deref()).await?;
@@ -765,18 +790,19 @@ async fn prepare_target(
         .await?;
     client.runtime_enable(session_id.as_deref()).await?;
     client.network_enable(session_id.as_deref()).await?;
-    match download_dir {
-        Some(dir) => {
-            let dir_str = dir.display().to_string();
-            client
-                .set_download_behavior(session_id.as_deref(), "allow", Some(&dir_str))
-                .await?;
-        }
-        None => {
-            client
-                .set_download_behavior(session_id.as_deref(), "deny", None)
-                .await?;
-        }
-    }
     Ok((session_id, requests))
+}
+
+/// Let the browser save downloads only in `folder`, or refuse them without one.
+async fn restrict_downloads(
+    client: &CdpClient,
+    session_id: Option<&str>,
+    folder: Option<&Path>,
+) -> Result<(), BrowserError> {
+    let Some(folder) = folder else {
+        return client.set_download_behavior(session_id, "deny", None).await;
+    };
+    client
+        .set_download_behavior(session_id, "allow", Some(&folder.display().to_string()))
+        .await
 }

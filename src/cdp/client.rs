@@ -14,7 +14,10 @@ use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_tungstenite::tungstenite::{Message, protocol::WebSocketConfig};
 
-use crate::{cdp::payload::CdpEvent, error::BrowserError};
+use crate::{
+    cdp::{page::is_main_frame_event, payload::CdpEvent},
+    error::BrowserError,
+};
 
 /// Commands that wait for a reply. `None` once the connection has ended, so that no command starts
 /// to wait after the last reply.
@@ -39,6 +42,7 @@ pub struct CdpClient {
     outbound_tx: mpsc::Sender<Message>,
     pending: Arc<Mutex<PendingMap>>,
     events_tx: broadcast::Sender<CdpEvent>,
+    page_events_tx: broadcast::Sender<CdpEvent>,
     guard_routes: Arc<Mutex<GuardRoutes>>,
     command_timeout: Duration,
 }
@@ -78,6 +82,7 @@ impl CdpClient {
         let (mut ws_sink, mut ws_reader) = ws_stream.split();
         let (outbound_tx, mut outbound_rx) = mpsc::channel::<Message>(256);
         let (events_tx, _) = broadcast::channel::<CdpEvent>(512);
+        let (page_events_tx, _) = broadcast::channel::<CdpEvent>(512);
         let pending: Arc<Mutex<PendingMap>> = Arc::new(Mutex::new(Some(HashMap::new())));
         let guard_routes: Arc<Mutex<GuardRoutes>> = Arc::default();
 
@@ -101,6 +106,7 @@ impl CdpClient {
         // Reader & demux task
         let pending_reader = Arc::clone(&pending);
         let events_reader = events_tx.clone();
+        let page_events_reader = page_events_tx.clone();
         let guard_reader = Arc::clone(&guard_routes);
         let pong_tx = outbound_tx.downgrade();
         tokio::spawn(async move {
@@ -118,6 +124,7 @@ impl CdpClient {
                             txt.as_str(),
                             &pending_reader,
                             &events_reader,
+                            &page_events_reader,
                             &guard_reader,
                         );
                     }
@@ -127,6 +134,7 @@ impl CdpClient {
                                 txt,
                                 &pending_reader,
                                 &events_reader,
+                                &page_events_reader,
                                 &guard_reader,
                             );
                         }
@@ -172,6 +180,7 @@ impl CdpClient {
             outbound_tx,
             pending,
             events_tx,
+            page_events_tx,
             guard_routes,
             command_timeout,
         })
@@ -190,6 +199,15 @@ impl CdpClient {
     /// Subscribe to live async CDP events (`Page.frameNavigated`, `Page.loadEventFired`, etc.).
     pub fn subscribe_events(&self) -> broadcast::Receiver<CdpEvent> {
         self.events_tx.subscribe()
+    }
+
+    /// Subscribe to what the main frames of all tabs show: each new document, and when it has
+    /// loaded.
+    ///
+    /// A busy page reports hundreds of requests per second, and those would push these events out of
+    /// [`Self::subscribe_events`]. The origin checks must not miss a document.
+    pub(crate) fn subscribe_page_events(&self) -> broadcast::Receiver<CdpEvent> {
+        self.page_events_tx.subscribe()
     }
 
     /// Receive every event of `session_id` that holds back a request or announces a new session.
@@ -348,6 +366,7 @@ fn handle_incoming_json(
     raw: &str,
     pending: &Arc<Mutex<PendingMap>>,
     events_tx: &broadcast::Sender<CdpEvent>,
+    page_events_tx: &broadcast::Sender<CdpEvent>,
     guard_routes: &Arc<Mutex<GuardRoutes>>,
 ) {
     let Ok(val) = serde_json::from_str::<Value>(raw) else {
@@ -411,10 +430,10 @@ fn handle_incoming_json(
                 return;
             }
         }
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "sending fails only when nobody is subscribed to events"
-        )]
-        let _ = events_tx.send(event);
+        // Sending fails only when nobody is subscribed.
+        if is_main_frame_event(&event) {
+            drop(page_events_tx.send(event.clone()));
+        }
+        drop(events_tx.send(event));
     }
 }

@@ -2,6 +2,7 @@
 //! and tracing events into bounded in-memory buffers.
 
 use std::{
+    future::Future,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
@@ -36,6 +37,7 @@ struct TelemetryState {
 pub(super) struct TabTelemetry {
     state: Arc<Mutex<TelemetryState>>,
     trace_complete_notify: Arc<Notify>,
+    dialog_opened_notify: Arc<Notify>,
     task: JoinHandle<()>,
 }
 
@@ -51,6 +53,7 @@ impl TabTelemetry {
         }
         let state = Arc::new(Mutex::new(initial));
         let trace_complete_notify = Arc::new(Notify::new());
+        let dialog_opened_notify = Arc::new(Notify::new());
         let events = client.subscribe_events();
         let task = tokio::spawn(collect_telemetry_events(
             client.clone(),
@@ -58,10 +61,12 @@ impl TabTelemetry {
             events,
             Arc::clone(&state),
             Arc::clone(&trace_complete_notify),
+            Arc::clone(&dialog_opened_notify),
         ));
         Self {
             state,
             trace_complete_notify,
+            dialog_opened_notify,
             task,
         }
     }
@@ -138,6 +143,25 @@ impl TabTelemetry {
         }
     }
 
+    /// Wait until the page has a dialog open. Ends at once if it already has.
+    pub(super) fn dialog_opened(&self) -> impl Future<Output = ()> + use<> {
+        let state = Arc::clone(&self.state);
+        let opened = Arc::clone(&self.dialog_opened_notify);
+        async move {
+            loop {
+                let notified = opened.notified();
+                tokio::pin!(notified);
+                // Before looking at the state, so that a dialog that opens in between is not missed.
+                notified.as_mut().enable();
+                let is_open = state.lock().is_ok_and(|guard| guard.dialogs.state().open);
+                if is_open {
+                    return;
+                }
+                notified.await;
+            }
+        }
+    }
+
     pub(super) fn start_trace(&self) -> Result<(), BrowserError> {
         let mut guard = self
             .state
@@ -203,6 +227,7 @@ async fn collect_telemetry_events(
     mut events: tokio::sync::broadcast::Receiver<CdpEvent>,
     state: Arc<Mutex<TelemetryState>>,
     trace_complete_notify: Arc<Notify>,
+    dialog_opened_notify: Arc<Notify>,
 ) {
     loop {
         match events.recv().await {
@@ -248,7 +273,9 @@ async fn collect_telemetry_events(
                             None
                         }
                         "Page.javascriptDialogOpening" => {
-                            guard.dialogs.record_opening(&event.params)
+                            let policy = guard.dialogs.record_opening(&event.params);
+                            dialog_opened_notify.notify_waiters();
+                            policy
                         }
                         "Page.javascriptDialogClosed" => {
                             guard.dialogs.record_closed();

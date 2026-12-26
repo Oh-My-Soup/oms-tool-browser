@@ -121,7 +121,7 @@ impl CdpClient {
         nav_wait_timeout: Duration,
     ) -> Result<VerifiedNavigation, BrowserError> {
         // Subscribe BEFORE issuing `Page.navigate` so zero async events are missed!
-        let mut events_rx = self.subscribe_events();
+        let mut events_rx = self.subscribe_page_events();
 
         let nav_res = self
             .send_command("Page.navigate", json!({ "url": url }), session_id)
@@ -164,10 +164,6 @@ impl CdpClient {
                     }
 
                     if ev.method == "Page.frameNavigated" {
-                        if ev.params.pointer("/frame/parentId").is_some() {
-                            // An embedded frame. If its address was refused, it shows an error page.
-                            continue;
-                        }
                         let nav_url = ev
                             .params
                             .get("frame")
@@ -327,6 +323,16 @@ fn frame_document_url(frame: &Value) -> Option<String> {
         .and_then(Value::as_str)
         .unwrap_or("");
     Some(format!("{url}{fragment}"))
+}
+
+/// Whether an event tells which document a main frame shows, or that it has loaded. An embedded
+/// frame does not count: if its address was refused, it shows an error page.
+pub(super) fn is_main_frame_event(event: &CdpEvent) -> bool {
+    match event.method.as_str() {
+        "Page.loadEventFired" => true,
+        "Page.frameNavigated" => event.params.pointer("/frame/parentId").is_none(),
+        _ => false,
+    }
 }
 
 /// URL committed by a main-frame `Page.frameNavigated` event, or `None` for any other event.

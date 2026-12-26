@@ -153,17 +153,6 @@ impl CdpClient {
         Ok(())
     }
 
-    /// `Network.clearBrowserCookies` -> removes all cookies in the active browser context.
-    pub async fn network_clear_browser_cookies(
-        &self,
-        session_id: Option<&str>,
-    ) -> Result<(), BrowserError> {
-        let _ = self
-            .send_command("Network.clearBrowserCookies", json!({}), session_id)
-            .await?;
-        Ok(())
-    }
-
     /// `Page.handleJavaScriptDialog` -> accepts or dismisses the open alert/confirm/prompt dialog.
     pub async fn page_handle_javascript_dialog(
         &self,

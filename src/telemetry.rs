@@ -84,6 +84,18 @@ impl ConsoleLevel {
             _ => Self::Log,
         }
     }
+
+    /// The name that a [`ConsoleQuery`] uses.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Log => "log",
+            Self::Info => "info",
+            Self::Warn => "warn",
+            Self::Error => "error",
+            Self::Debug => "debug",
+            Self::PageError => "page_error",
+        }
+    }
 }
 
 /// Single console or uncaught exception entry retained in [`ConsoleRingBuffer`].

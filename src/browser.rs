@@ -24,7 +24,7 @@ pub use supervisor::{
 };
 pub use tab::{DEFAULT_TAB_NAME, ManagedTabSummary};
 pub use tool::{
-    BROWSER_EVALUATE_TOOL_ID, BROWSER_TOOL_ID, BrowserEvaluateTool, BrowserTool,
+    BROWSER_EVALUATE_TOOL_ID, BROWSER_TOOL_ID, BrowserEvaluateTool, BrowserTool, ImageBlobRecorder,
     MAX_EVAL_RESULT_BYTES,
 };
 pub use viewport::{

@@ -5,7 +5,11 @@ use oms_contracts::{CapabilitySpec, ContentBlock, ToolOutput};
 use oms_sdk::SdkError;
 use serde_json::{Value, json};
 
-use super::{input::BrowserToolInput, reported_refs};
+use super::{
+    input::BrowserToolInput,
+    render::{dialog_text, downloads_text},
+    reported_refs,
+};
 use crate::{
     aria::AriaSnapshotOptions,
     aria_diff::AriaSnapshotDiffResult,
@@ -209,19 +213,7 @@ pub(super) async fn run_downloads_action(
     input: &BrowserToolInput,
     granted: &[CapabilitySpec],
 ) -> Result<ToolOutput, SdkError> {
-    let op = input
-        .operation
-        .as_deref()
-        .unwrap_or_else(|| {
-            if input.effective_save_path().is_some() {
-                "set_dir"
-            } else {
-                "list"
-            }
-        })
-        .trim()
-        .to_ascii_lowercase();
-    match op.as_str() {
+    match input.downloads_operation().as_str() {
         "set_dir" | "configure" => {
             let res = sup
                 .set_download_dir(input.name.as_deref(), input.effective_save_path(), granted)
@@ -241,7 +233,7 @@ pub(super) async fn run_downloads_action(
                 .await?;
             Ok(ToolOutput {
                 content_blocks: vec![ContentBlock::Text {
-                    text: format!("Tracked downloads: {}", list.len()),
+                    text: downloads_text(dir.as_deref(), &list),
                 }],
                 details_json: json!({
                     "download_dir": dir,
@@ -298,19 +290,21 @@ pub(super) async fn run_dialog_action(
             )
             .await?;
         let verb = if accept { "Accepted" } else { "Dismissed" };
+        // One dialog often leads to the next.
+        let state = sup.dialog_state(input.name.as_deref())?;
         return Ok(ToolOutput {
             content_blocks: vec![ContentBlock::Text {
-                text: format!("{verb} JS dialog"),
+                text: format!("{verb} JS dialog. {}", dialog_text(&state)),
             }],
             details_json: res,
             is_error: false,
             artifacts: Vec::new(),
         });
     }
-    let state = sup.dialog_state(input.name.as_deref(), granted).await?;
+    let state = sup.dialog_state(input.name.as_deref())?;
     Ok(ToolOutput {
         content_blocks: vec![ContentBlock::Text {
-            text: format!("JS dialog open={}", state.open),
+            text: dialog_text(&state),
         }],
         details_json: serde_json::to_value(&state).unwrap_or(Value::Null),
         is_error: false,

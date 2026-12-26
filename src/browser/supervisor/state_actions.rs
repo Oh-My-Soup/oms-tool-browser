@@ -11,7 +11,8 @@ use crate::{
     emulation::{EmulationOptions, known_device_preset_names, lookup_device_preset},
     error::BrowserError,
     path_confinement::{
-        resolve_confined_directory, write_confined_bytes, write_confined_private_bytes,
+        check_confined_write_target, resolve_confined_directory, write_confined_bytes,
+        write_confined_private_bytes,
     },
     policy::NormalizedOrigin,
     storage::{
@@ -62,11 +63,13 @@ impl BrowserSupervisor {
     }
 
     /// Export retained network entries as W3C HAR 1.2 JSON (with sensitive headers redacted `CS-56`)
-    /// and optionally write to a workspace-confined path.
+    /// and optionally write to a workspace-confined path. An existing file is replaced only with
+    /// `overwrite`.
     pub async fn export_har(
         &mut self,
         name: Option<&str>,
         save_path: Option<&str>,
+        overwrite: bool,
         max_entries: Option<usize>,
         granted_caps: &[CapabilitySpec],
     ) -> Result<Value, BrowserError> {
@@ -89,7 +92,7 @@ impl BrowserSupervisor {
             let serialized = serde_json::to_vec_pretty(&har).map_err(|error| {
                 BrowserError::InvalidArgument(format!("failed serializing HAR JSON: {error}"))
             })?;
-            let written = write_confined_bytes(root, rel, &serialized)?;
+            let written = write_confined_bytes(root, rel, &serialized, overwrite)?;
             Some(written.display().to_string())
         } else {
             None
@@ -190,7 +193,8 @@ impl BrowserSupervisor {
         Ok(cookies.len())
     }
 
-    /// Delete specific cookie names or clear all browser cookies in the session.
+    /// Delete the named cookies of the page that the tab shows, or all cookies that the browser
+    /// sends to that page. The cookies of other sites stay.
     pub async fn clear_cookies(
         &mut self,
         name: Option<&str>,
@@ -199,45 +203,60 @@ impl BrowserSupervisor {
     ) -> Result<Value, BrowserError> {
         let tab_name = normalize_tab_name(name);
         let mut access = self.begin_page_access(&tab_name, granted_caps).await?;
-        let page_url = self
+        let tab = self
             .tabs
             .get(&tab_name)
             .ok_or_else(|| BrowserError::TabNotFound {
                 tab_name: tab_name.clone(),
-            })?
-            .url
-            .clone();
-        let cleared_count = match cookie_names {
-            Some(names) if !names.is_empty() => {
-                let scope_url = (page_url != "about:blank").then_some(page_url.as_str());
-                for cookie_name in names {
+            })?;
+        let page_url = tab.origin.is_some().then(|| tab.url.clone());
+        let session_id = access.session_id.as_deref();
+        let selection = cookie_names.filter(|list| !list.is_empty());
+        let deleted = match (selection, &page_url) {
+            (Some(list), _) => {
+                for cookie_name in list {
                     access
                         .client
                         .network_delete_cookies(
-                            access.session_id.as_deref(),
+                            session_id,
                             cookie_name,
-                            scope_url,
+                            page_url.as_deref(),
                             None,
                             None,
                         )
                         .await?;
                 }
-                names.len()
+                list.len()
             }
-            _ => {
-                access
+            (None, Some(url)) => {
+                let cookies = access
                     .client
-                    .network_clear_browser_cookies(access.session_id.as_deref())
+                    .network_get_cookies(session_id, Some(std::slice::from_ref(url)))
                     .await?;
-                0
+                for cookie in &cookies {
+                    access
+                        .client
+                        .network_delete_cookies(
+                            session_id,
+                            &cookie.name,
+                            None,
+                            cookie.domain.as_deref(),
+                            cookie.path.as_deref(),
+                        )
+                        .await?;
+                }
+                cookies.len()
             }
+            // An empty page has no cookies.
+            (None, None) => 0,
         };
         self.check_page_origin(&tab_name, granted_caps, &mut access)
             .await?;
         Ok(json!({
             "tab": tab_name,
-            "cleared_all": cookie_names.is_none_or(<[String]>::is_empty),
-            "deleted_named": cleared_count,
+            "page_url": page_url.as_deref().map(redact_sensitive_url),
+            "all_cookies_of_page": selection.is_none(),
+            "deleted": deleted,
         }))
     }
 
@@ -508,17 +527,30 @@ impl BrowserSupervisor {
     }
 
     /// Configure a confined download directory on the browser via `Browser.setDownloadBehavior`.
+    /// Fails for a browser that this supervisor did not start.
     pub async fn set_download_dir(
         &mut self,
         name: Option<&str>,
         subdir: Option<&str>,
         granted_caps: &[CapabilitySpec],
     ) -> Result<Value, BrowserError> {
+        let tab_name = normalize_tab_name(name);
+        let tab = self
+            .tabs
+            .get(&tab_name)
+            .ok_or_else(|| BrowserError::TabNotFound {
+                tab_name: tab_name.clone(),
+            })?;
+        if !self.started_browser(&tab.cdp_ws_url) {
+            return Err(BrowserError::InvalidArgument(
+                "the download folder can only be set in a browser that this tool started. In this one it would also change where the user's own downloads go"
+                    .to_owned(),
+            ));
+        }
         let root = self.download_root()?.to_path_buf();
         let confined_dir = resolve_confined_directory(&root, subdir)?;
         let dir_str = confined_dir.display().to_string();
 
-        let tab_name = normalize_tab_name(name);
         let mut access = self.begin_page_access(&tab_name, granted_caps).await?;
         access
             .client
@@ -560,17 +592,16 @@ impl BrowserSupervisor {
     }
 
     /// Return current pending JS dialog state and active auto-handle policy.
-    pub async fn dialog_state(
-        &mut self,
-        name: Option<&str>,
-        granted_caps: &[CapabilitySpec],
-    ) -> Result<DialogState, BrowserError> {
+    ///
+    /// It asks the browser nothing, because a page with an open dialog does not answer.
+    pub fn dialog_state(&self, name: Option<&str>) -> Result<DialogState, BrowserError> {
         let tab_name = normalize_tab_name(name);
-        let _access = self.begin_page_access(&tab_name, granted_caps).await?;
         let tab = self
             .tabs
             .get(&tab_name)
             .ok_or(BrowserError::TabNotFound { tab_name })?;
+        // Without its connection the tab no longer learns about dialogs.
+        tab.requests.client()?;
         Ok(tab.telemetry.dialog_state())
     }
 
@@ -583,35 +614,16 @@ impl BrowserSupervisor {
         granted_caps: &[CapabilitySpec],
     ) -> Result<DialogState, BrowserError> {
         let tab_name = normalize_tab_name(name);
-        let access = self.begin_page_access(&tab_name, granted_caps).await?;
-        let pending_open = {
-            let tab = self
-                .tabs
-                .get(&tab_name)
-                .ok_or_else(|| BrowserError::TabNotFound {
-                    tab_name: tab_name.clone(),
-                })?;
+        let is_open = self.dialog_state(name)?.open;
+        if let Some(tab) = self.tabs.get(&tab_name) {
             tab.telemetry.set_dialog_policy(policy);
-            tab.telemetry.dialog_state().open
-        };
-        if let (Some(active), true) = (policy, pending_open) {
-            access
-                .client
-                .page_handle_javascript_dialog(
-                    access.session_id.as_deref(),
-                    active == DialogPolicy::Accept,
-                    None,
-                )
-                .await?;
-            if let Some(tab) = self.tabs.get(&tab_name) {
-                tab.telemetry.mark_dialog_closed();
-            }
         }
-        let tab = self
-            .tabs
-            .get(&tab_name)
-            .ok_or(BrowserError::TabNotFound { tab_name })?;
-        Ok(tab.telemetry.dialog_state())
+        if let (Some(active), true) = (policy, is_open) {
+            let accept = active == DialogPolicy::Accept;
+            self.answer_dialog(&tab_name, accept, None, granted_caps)
+                .await?;
+        }
+        self.dialog_state(name)
     }
 
     /// Explicitly accept or dismiss a JavaScript dialog via `Page.handleJavaScriptDialog`.
@@ -623,21 +635,55 @@ impl BrowserSupervisor {
         granted_caps: &[CapabilitySpec],
     ) -> Result<Value, BrowserError> {
         let tab_name = normalize_tab_name(name);
-        let mut access = self.begin_page_access(&tab_name, granted_caps).await?;
-        access
-            .client
-            .page_handle_javascript_dialog(access.session_id.as_deref(), accept, prompt_text)
-            .await?;
-        if let Some(tab) = self.tabs.get(&tab_name) {
-            tab.telemetry.mark_dialog_closed();
-        }
-        self.check_page_origin(&tab_name, granted_caps, &mut access)
+        self.answer_dialog(&tab_name, accept, prompt_text, granted_caps)
             .await?;
         Ok(json!({
             "tab": tab_name,
             "accepted": accept,
             "prompt_text_supplied": prompt_text.is_some(),
         }))
+    }
+
+    /// Answer the open dialog of a tab, and only then check the page: the browser does not tell what
+    /// a page shows while a dialog is open in it.
+    async fn answer_dialog(
+        &mut self,
+        tab_name: &str,
+        accept: bool,
+        prompt_text: Option<&str>,
+        granted_caps: &[CapabilitySpec],
+    ) -> Result<(), BrowserError> {
+        let mut access = self.connect_page(tab_name)?;
+        let tab = self
+            .tabs
+            .get(tab_name)
+            .ok_or_else(|| BrowserError::TabNotFound {
+                tab_name: tab_name.to_owned(),
+            })?;
+        // The page goes on as soon as the dialog is answered, with the grants of this call.
+        tab.requests
+            .update(tab.document_origin.as_ref(), granted_caps);
+        // Not after the answer, which would forget a dialog that the page opens right then.
+        tab.telemetry.mark_dialog_closed();
+        let next_dialog = tab.telemetry.dialog_opened();
+        access
+            .client
+            .page_handle_javascript_dialog(access.session_id.as_deref(), accept, prompt_text)
+            .await?;
+
+        let page_answers = tokio::select! {
+            shown = access.client.page_main_frame_url(access.session_id.as_deref()) => {
+                shown?;
+                true
+            }
+            // The page is checked after the last of its dialogs.
+            () = next_dialog => false,
+        };
+        if page_answers {
+            self.check_page_origin(tab_name, granted_caps, &mut access)
+                .await?;
+        }
+        Ok(())
     }
 
     /// Apply viewport, device preset, user agent, geolocation, timezone, locale, color scheme,
@@ -785,11 +831,13 @@ impl BrowserSupervisor {
     }
 
     /// Stop CDP performance tracing (`Tracing.end`), await collected chunks, and optionally save
-    /// the bounded trace JSON to a workspace-confined file.
+    /// the bounded trace JSON to a workspace-confined file. An existing file is replaced only with
+    /// `overwrite`.
     pub async fn trace_stop(
         &mut self,
         name: Option<&str>,
         save_path: Option<&str>,
+        overwrite: bool,
         granted_caps: &[CapabilitySpec],
     ) -> Result<TraceStopReport, BrowserError> {
         let tab_name = normalize_tab_name(name);
@@ -806,6 +854,10 @@ impl BrowserSupervisor {
             return Err(BrowserError::InvalidArgument(
                 "no active CDP trace on this tab; call `trace_start` first".to_owned(),
             ));
+        }
+        // A trace that ended cannot be saved again under another name.
+        if let Some(rel) = save_path {
+            check_confined_write_target(self.workspace_root()?, rel, overwrite)?;
         }
         access
             .client
@@ -834,7 +886,7 @@ impl BrowserSupervisor {
             let serialized = serde_json::to_vec(&doc).map_err(|error| {
                 BrowserError::InvalidArgument(format!("failed serializing trace JSON: {error}"))
             })?;
-            let written = write_confined_bytes(root, rel, &serialized)?;
+            let written = write_confined_bytes(root, rel, &serialized, overwrite)?;
             Some(written.display().to_string())
         } else {
             None

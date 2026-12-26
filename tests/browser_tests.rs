@@ -2604,8 +2604,9 @@ fn attenuated_non_empty_caps_never_fallback_and_http_to_data_redirect_denied() {
 
 #[tokio::test]
 async fn cdp_broadcast_lagged_fails_closed_and_closes_target() {
-    // Dedicated mock CDP server that floods >512 async CDP events BEFORE replying to `Page.navigate`,
-    // deterministically triggering `broadcast::error::RecvError::Lagged(_)` on the client!
+    // Dedicated mock CDP server that floods >512 main-frame navigations BEFORE replying to
+    // `Page.navigate`, deterministically triggering `broadcast::error::RecvError::Lagged(_)` on the
+    // client! Other events do not count, however many there are.
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind lag mock listener");
@@ -2651,9 +2652,10 @@ async fn cdp_broadcast_lagged_fails_closed_and_closes_target() {
                     // Flood 600 events BEFORE sending the Page.navigate response so the 512-slot
                     // broadcast receiver deterministically overflows and lags!
                     for i in 0..600u32 {
+                        let url = format!("https://trusted.example.com/flood/{i}");
                         let mut ev = json!({
-                            "method": "Runtime.consoleAPICalled",
-                            "params": { "seq": i }
+                            "method": "Page.frameNavigated",
+                            "params": { "frame": { "id": "frame-lag", "url": url } }
                         });
                         if let Some(sid) = &session_id {
                             ev["sessionId"] = Value::String(sid.clone());

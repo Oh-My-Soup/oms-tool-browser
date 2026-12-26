@@ -17,23 +17,24 @@ use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
 use oms_contracts::{
     ApprovalSeverity, BlobRef, BranchId, CapabilitySpec, ContentBlock, ContentDigest,
-    LogicalCallId, NetworkProtocol, RedirectPolicy, ResourceHandleId, SecretHandleId, SessionId,
-    ToolInvocation, TurnId,
+    FsConstraints, LogicalCallId, NetworkProtocol, RedirectPolicy, RelativeResourcePath,
+    ResourceHandleId, SecretHandleId, SessionId, ToolInvocation, ToolOutput, TurnId,
 };
 use oms_sdk::{
     CancelSignal, DenyAllHostCapProxy, ProgressReporter, SdkError, Tool, ToolExecutionContext,
 };
+#[cfg(unix)]
+use oms_tool_browser::ManagedBrowserLauncher;
 use oms_tool_browser::{
     BROWSER_EVAL_CAPABILITY_HANDLE, BROWSER_EVALUATE_TOOL_ID, BROWSER_NAV_CAPABILITY_HANDLE,
     BROWSER_STORAGE_STATE_EXPORT_OPERATION, BROWSER_STORAGE_STATE_IMPORT_OPERATION,
     BROWSER_STORAGE_STATE_SECRET_HANDLE, BROWSER_TOOL_ID, BrowserActionKind, BrowserEvaluateTool,
     BrowserMode, BrowserSecurityPolicy, BrowserSupervisor, BrowserTool, BrowserToolConfig,
-    MAX_EVAL_EXPRESSION_BYTES, MAX_EVAL_RESULT_BYTES, MAX_STORAGE_STATE_FILE_BYTES,
-    MAX_STORAGE_VALUE_BYTES, NormalizedOrigin, REDACTED_VALUE, SubresourceRule,
-    canonicalize_confinement_root, classify_browser_action,
+    MAX_CONFINED_WRITE_BYTES, MAX_EVAL_EXPRESSION_BYTES, MAX_EVAL_RESULT_BYTES,
+    MAX_STORAGE_STATE_FILE_BYTES, MAX_STORAGE_VALUE_BYTES, ManagedBrowserLaunchConfig,
+    NormalizedOrigin, REDACTED_VALUE, SubresourceRule, canonicalize_confinement_root,
+    classify_browser_action,
 };
-#[cfg(unix)]
-use oms_tool_browser::{ManagedBrowserLaunchConfig, ManagedBrowserLauncher};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
@@ -81,6 +82,23 @@ fn process_cap(handle: &str) -> CapabilitySpec {
     }
 }
 
+/// The right to write `path`, or anywhere in the workspace.
+fn workspace_write_cap(path: Option<&str>) -> CapabilitySpec {
+    CapabilitySpec::FsWrite {
+        root_handle: ResourceHandleId::new("workspace-root").expect("valid handle"),
+        subpath: path.map(|path| RelativeResourcePath::parse(path).expect("valid path")),
+        max_write_bytes: path.map(|_| MAX_CONFINED_WRITE_BYTES as u64),
+    }
+}
+
+fn workspace_read_cap(path: &str) -> CapabilitySpec {
+    CapabilitySpec::FsRead {
+        root_handle: ResourceHandleId::new("workspace-root").expect("valid handle"),
+        subpath: Some(RelativeResourcePath::parse(path).expect("valid path")),
+        constraints: FsConstraints::default(),
+    }
+}
+
 fn storage_state_secret_cap(origin: &str) -> CapabilitySpec {
     CapabilitySpec::SecretUse {
         secret_handle: SecretHandleId::new(BROWSER_STORAGE_STATE_SECRET_HANDLE)
@@ -109,6 +127,66 @@ fn make_temp_dir(label: &str) -> PathBuf {
     ));
     fs::create_dir_all(&dir).expect("create temp test dir");
     dir
+}
+
+/// Settings that start a program which announces `server`, like a browser that OMS starts does.
+fn started_browser_config(server: &RichMockServer, folder: &Path) -> BrowserToolConfig {
+    let ws_url = &server.ws_url;
+    let (name, script) = if cfg!(windows) {
+        let wait = r"%SystemRoot%\System32\ping.exe -n 60 127.0.0.1 >nul";
+        (
+            "browser.cmd",
+            format!("@echo off\r\n>&2 echo DevTools listening on {ws_url}\r\n{wait}\r\n"),
+        )
+    } else {
+        (
+            "browser.sh",
+            format!(
+                "#!/bin/sh\nprintf 'DevTools listening on {ws_url}\\n' >&2\nexec tail -f /dev/null\n"
+            ),
+        )
+    };
+    let program = folder.join(name);
+    fs::write(&program, script).expect("write browser script");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).expect("chmod +x");
+    }
+    BrowserToolConfig::managed().with_launch_config(
+        ManagedBrowserLaunchConfig::default()
+            .with_executable_path(&program)
+            .with_user_data_dir_root(folder),
+    )
+}
+
+fn portal_policy() -> BrowserSecurityPolicy {
+    BrowserSecurityPolicy::new()
+        .with_allowed_origin("https://portal.example.com")
+        .expect("origin")
+}
+
+async fn call(
+    tool: &BrowserTool,
+    arguments: Value,
+    granted: &[CapabilitySpec],
+) -> Result<ToolOutput, SdkError> {
+    let invocation = make_invocation(1, BROWSER_TOOL_ID, arguments, granted.to_vec());
+    tool.execute(invocation, make_ctx(1)).await
+}
+
+async fn open_portal(tool: &BrowserTool) -> ToolOutput {
+    let arguments = json!({ "action": "open", "url": "https://portal.example.com/home" });
+    call(tool, arguments, &portal_caps()).await.expect("open")
+}
+
+/// What the model sees of a result.
+fn shown_text(output: &ToolOutput) -> &str {
+    match output.content_blocks.first() {
+        Some(ContentBlock::Text { text }) => text,
+        other => panic!("expected text, got {other:?}"),
+    }
 }
 
 fn synthetic_png(width: u32, height: u32, payload: &[u8]) -> Vec<u8> {
@@ -161,6 +239,9 @@ struct RichMockState {
     trace_chunks: Vec<Value>,
     /// Queue of async CDP events pushed onto the next command reply.
     queued_events: Vec<Value>,
+    /// Dialogs that the page shows one after the other. While one is open the browser does not
+    /// answer `Page.getFrameTree`.
+    open_dialogs: usize,
 }
 
 struct RichMockServer {
@@ -245,6 +326,10 @@ impl RichMockServer {
                             guard.commands.push((method.clone(), params.clone()));
                             let extra_events = std::mem::take(&mut guard.queued_events);
                             post_events.extend(extra_events);
+
+                            if method == "Page.getFrameTree" && guard.open_dialogs > 0 {
+                                continue;
+                            }
 
                             match method.as_str() {
                                 "Target.createTarget" => {
@@ -592,6 +677,9 @@ impl RichMockServer {
                                     let target_name = params["name"].as_str().unwrap_or("");
                                     guard.cookies.retain(|cookie| {
                                         cookie["name"].as_str() != Some(target_name)
+                                            || params
+                                                .get("domain")
+                                                .is_some_and(|domain| *domain != cookie["domain"])
                                     });
                                     json!({})
                                 }
@@ -601,6 +689,14 @@ impl RichMockServer {
                                 }
                                 "Page.handleJavaScriptDialog" => {
                                     guard.handled_dialogs.push(params);
+                                    guard.open_dialogs = guard.open_dialogs.saturating_sub(1);
+                                    if guard.open_dialogs > 0 {
+                                        post_events.push(json!({
+                                            "method": "Page.javascriptDialogOpening",
+                                            "sessionId": session_id,
+                                            "params": { "type": "alert", "message": "next one" }
+                                        }));
+                                    }
                                     json!({})
                                 }
                                 "Tracing.end" => {
@@ -927,16 +1023,22 @@ async fn managed_browser_launcher_spawns_isolated_profile_binds_loopback_and_cle
 async fn screenshot_emits_multimodal_image_ref_saves_confined_file_and_tracks_diff() {
     let server = RichMockServer::start().await;
     let workspace = make_temp_dir("screenshot");
+    let stored = Arc::new(Mutex::new(Vec::new()));
+    let store = Arc::clone(&stored);
     let tool = BrowserTool::new(
         BrowserToolConfig::new(&server.ws_url)
             .with_workspace_root(&workspace)
-            .with_policy(
-                BrowserSecurityPolicy::new()
-                    .with_allowed_origin("https://portal.example.com")
-                    .expect("origin"),
-            ),
-    );
-    let caps = portal_caps();
+            .with_policy(portal_policy()),
+    )
+    .with_image_blob_recorder(Arc::new(move |blob_ref, media_type, bytes| {
+        store
+            .lock()
+            .expect("lock")
+            .push((blob_ref.clone(), media_type.to_owned(), bytes.to_vec()));
+        Ok(())
+    }));
+    let mut caps = portal_caps();
+    caps.push(workspace_write_cap(None));
 
     tool.execute(
         make_invocation(
@@ -983,6 +1085,15 @@ async fn screenshot_emits_multimodal_image_ref_saves_confined_file_and_tracks_di
     assert_eq!(shot_one.artifacts.len(), 1);
     assert_eq!(shot_one.artifacts[0].blob_ref, expected_blob);
     assert_eq!(shot_one.artifacts[0].digest, expected_digest);
+    // The host has the bytes that the reference stands for, so that the model can see them.
+    assert_eq!(
+        *stored.lock().expect("lock"),
+        vec![(
+            expected_blob,
+            "image/png".to_owned(),
+            expected_bytes.clone()
+        )]
+    );
     assert_eq!(shot_one.details_json["width"], 800);
     assert_eq!(shot_one.details_json["height"], 600);
     assert_eq!(shot_one.details_json["diff"]["changed"], true);
@@ -1044,6 +1155,90 @@ async fn screenshot_emits_multimodal_image_ref_saves_confined_file_and_tracks_di
 }
 
 #[tokio::test]
+async fn screenshot_with_a_path_declares_a_write_and_replaces_files_only_on_request() {
+    let server = RichMockServer::start().await;
+    let workspace = make_temp_dir("screenshot-write");
+    fs::write(workspace.join("main.rs"), b"fn main() {}").expect("write source file");
+    let tool = BrowserTool::new(
+        BrowserToolConfig::new(&server.ws_url)
+            .with_workspace_root(&workspace)
+            .with_policy(portal_policy()),
+    );
+    open_portal(&tool).await;
+
+    let arguments = json!({ "action": "screenshot", "save_path": "main.rs" });
+    let declared = tool
+        .invocation_capabilities(&arguments)
+        .expect("capabilities");
+    assert!(
+        declared.contains(&workspace_write_cap(Some("main.rs"))),
+        "{declared:?}"
+    );
+
+    let not_granted = call(&tool, arguments.clone(), &portal_caps()).await;
+    assert!(
+        matches!(not_granted, Err(SdkError::CapabilityDenied(_))),
+        "{not_granted:?}"
+    );
+    let other_file = [portal_caps(), vec![workspace_write_cap(Some("main"))]].concat();
+    let wrong_grant = call(&tool, arguments.clone(), &other_file).await;
+    assert!(
+        matches!(wrong_grant, Err(SdkError::CapabilityDenied(_))),
+        "{wrong_grant:?}"
+    );
+    let existing = call(&tool, arguments, &declared).await;
+    assert!(
+        matches!(&existing, Err(SdkError::InvalidArgument(message)) if message.contains("already exists")),
+        "{existing:?}"
+    );
+    assert_eq!(
+        fs::read(workspace.join("main.rs")).expect("read"),
+        b"fn main() {}"
+    );
+
+    let replaced = json!({ "action": "screenshot", "save_path": "main.rs", "overwrite": true });
+    let output = call(&tool, replaced, &declared).await.expect("overwrite");
+    assert_eq!(
+        fs::read(workspace.join("main.rs")).expect("read"),
+        synthetic_png(800, 600, b"initial-frame-pixels")
+    );
+    // Nothing stores the image here, so the result must not refer to one.
+    assert_eq!(output.content_blocks.len(), 1);
+    assert!(shown_text(&output).contains("The image is not shown"));
+
+    drop(fs::remove_dir_all(&workspace));
+}
+
+#[tokio::test]
+async fn trace_that_cannot_be_saved_keeps_running() {
+    let server = RichMockServer::start().await;
+    let workspace = make_temp_dir("trace-exists");
+    fs::write(workspace.join("old.json"), b"{}").expect("write old trace");
+    let tool = BrowserTool::new(
+        BrowserToolConfig::new(&server.ws_url)
+            .with_workspace_root(&workspace)
+            .with_policy(portal_policy()),
+    );
+    open_portal(&tool).await;
+    let caps = [portal_caps(), vec![workspace_write_cap(None)]].concat();
+    call(&tool, json!({ "action": "trace_start" }), &caps)
+        .await
+        .expect("trace_start");
+
+    let taken = json!({ "action": "trace_stop", "save_path": "old.json" });
+    call(&tool, taken, &caps)
+        .await
+        .expect_err("an existing file is not replaced");
+    let free = json!({ "action": "trace_stop", "save_path": "new.json" });
+    let stopped = call(&tool, free, &caps).await.expect("trace_stop");
+
+    assert_eq!(stopped.details_json["event_count"], 2);
+    assert!(workspace.join("new.json").exists());
+
+    drop(fs::remove_dir_all(&workspace));
+}
+
+#[tokio::test]
 async fn rich_cdp_actions_selectors_confined_uploads_and_bounded_waits_work() {
     let server = RichMockServer::start().await;
     let workspace = make_temp_dir("rich-actions");
@@ -1060,7 +1255,12 @@ async fn rich_cdp_actions_selectors_confined_uploads_and_bounded_waits_work() {
                     .expect("origin"),
             ),
     );
-    let caps = portal_caps();
+    let mut caps = portal_caps();
+    let upload = json!({
+        "action": "upload_file",
+        "selector": "input[type=\"file\"]",
+        "files": ["docs/invoice.txt"]
+    });
 
     tool.execute(
         make_invocation(
@@ -1156,20 +1356,18 @@ async fn rich_cdp_actions_selectors_confined_uploads_and_bounded_waits_work() {
     assert_eq!(checked.details_json["checked"], true);
 
     // Workspace-confined file upload succeeds; traversal outside workspace fails closed before CDP!
-    let uploaded = tool
-        .execute(
-            make_invocation(
-                7,
-                BROWSER_TOOL_ID,
-                json!({
-                    "action": "upload_file",
-                    "selector": "input[type=\"file\"]",
-                    "files": ["docs/invoice.txt"]
-                }),
-                caps.clone(),
-            ),
-            make_ctx(7),
-        )
+    let not_granted = call(&tool, upload.clone(), &caps).await;
+    assert!(
+        matches!(not_granted, Err(SdkError::CapabilityDenied(_))),
+        "{not_granted:?}"
+    );
+    let declared = tool.invocation_capabilities(&upload).expect("capabilities");
+    assert!(
+        declared.contains(&workspace_read_cap("docs/invoice.txt")),
+        "{declared:?}"
+    );
+    caps = declared;
+    let uploaded = call(&tool, upload, &caps)
         .await
         .expect("confined upload_file");
     assert_eq!(
@@ -1303,32 +1501,33 @@ async fn rich_cdp_actions_selectors_confined_uploads_and_bounded_waits_work() {
 async fn console_network_har_cookies_storage_downloads_dialogs_emulation_tracing_diffs_and_a11y() {
     let server = RichMockServer::start().await;
     let workspace = make_temp_dir("telemetry-suite");
-    let private_storage = make_temp_dir("telemetry-private-state");
+    let browser_folder = make_temp_dir("telemetry-browser");
+    // Created on first use.
+    let private_storage = browser_folder.join("browser-state");
     let tool = BrowserTool::new(
-        BrowserToolConfig::new(&server.ws_url)
+        started_browser_config(&server, &browser_folder)
             .with_workspace_root(&workspace)
             .with_storage_state_dir(&private_storage)
-            .with_policy(
-                BrowserSecurityPolicy::new()
-                    .with_allowed_origin("https://portal.example.com")
-                    .expect("origin"),
-            ),
+            .with_policy(portal_policy()),
     );
-    let caps = portal_caps();
+    let mut caps = portal_caps();
+    caps.push(workspace_write_cap(None));
     let mut export_caps = caps.clone();
     export_caps.push(storage_state_secret_cap("https://portal.example.com"));
 
-    tool.execute(
-        make_invocation(
-            1,
-            BROWSER_TOOL_ID,
-            json!({ "action": "open", "url": "https://portal.example.com/dashboard" }),
-            caps.clone(),
-        ),
-        make_ctx(1),
-    )
-    .await
-    .expect("open");
+    let opened = tool
+        .execute(
+            make_invocation(
+                1,
+                BROWSER_TOOL_ID,
+                json!({ "action": "open", "url": "https://portal.example.com/dashboard" }),
+                caps.clone(),
+            ),
+            make_ctx(1),
+        )
+        .await
+        .expect("open");
+    let session = opened.details_json["session_id"].clone();
 
     // Configure confined download directory, then queue console, network, download, and dialog CDP events.
     let dl_cfg = tool
@@ -1355,7 +1554,7 @@ async fn console_network_har_cookies_storage_downloads_dialogs_emulation_tracing
         guard.queued_events.extend([
             json!({
                 "method": "Runtime.consoleAPICalled",
-                "sessionId": "sess-target-1",
+                "sessionId": session,
                 "params": {
                     "type": "warning",
                     "args": [{ "type": "string", "value": "deprecated-api" }]
@@ -1363,7 +1562,7 @@ async fn console_network_har_cookies_storage_downloads_dialogs_emulation_tracing
             }),
             json!({
                 "method": "Network.requestWillBeSent",
-                "sessionId": "sess-target-1",
+                "sessionId": session,
                 "params": {
                     "requestId": "r1",
                     "timestamp": 10.0,
@@ -1381,7 +1580,7 @@ async fn console_network_har_cookies_storage_downloads_dialogs_emulation_tracing
             }),
             json!({
                 "method": "Network.responseReceived",
-                "sessionId": "sess-target-1",
+                "sessionId": session,
                 "params": {
                     "requestId": "r1",
                     "response": {
@@ -1394,7 +1593,7 @@ async fn console_network_har_cookies_storage_downloads_dialogs_emulation_tracing
             }),
             json!({
                 "method": "Network.loadingFinished",
-                "sessionId": "sess-target-1",
+                "sessionId": session,
                 "params": { "requestId": "r1", "timestamp": 10.1, "encodedDataLength": 256.0 }
             }),
             json!({
@@ -1416,7 +1615,7 @@ async fn console_network_har_cookies_storage_downloads_dialogs_emulation_tracing
             }),
             json!({
                 "method": "Page.javascriptDialogOpening",
-                "sessionId": "sess-target-1",
+                "sessionId": session,
                 "params": {
                     "type": "prompt",
                     "message": "Enter confirmation code",
@@ -1479,6 +1678,11 @@ async fn console_network_har_cookies_storage_downloads_dialogs_emulation_tracing
         .await
         .expect("console");
     assert_eq!(console.details_json["entries"][0]["text"], "deprecated-api");
+    let console_text = shown_text(&console);
+    assert!(
+        console_text.contains("warn: deprecated-api"),
+        "{console_text}"
+    );
 
     let net = tool
         .execute(
@@ -1497,6 +1701,11 @@ async fn console_network_har_cookies_storage_downloads_dialogs_emulation_tracing
     assert!(!net_json.contains("secret-cookie"));
     assert!(!net_json.contains("new-secret"));
     assert!(net_json.contains(REDACTED_VALUE));
+    let net_text = shown_text(&net);
+    assert!(
+        net_text.contains("GET https://portal.example.com/api/me -> 200 (XHR, application/json"),
+        "{net_text}"
+    );
 
     let har = tool
         .execute(
@@ -1651,6 +1860,11 @@ async fn console_network_har_cookies_storage_downloads_dialogs_emulation_tracing
         confined_dl
             .starts_with(canonicalize_confinement_root(&workspace).expect("canon workspace"))
     );
+    let dl_text = shown_text(&dl_list);
+    assert!(
+        dl_text.contains("report.csv: completed, 128 of 128 bytes"),
+        "{dl_text}"
+    );
 
     // 4. JS dialog inspect + accept with prompt_text + auto policy
     let dlg_state = tool
@@ -1667,6 +1881,11 @@ async fn console_network_har_cookies_storage_downloads_dialogs_emulation_tracing
         .expect("dialog state");
     assert_eq!(dlg_state.details_json["open"], true);
     assert_eq!(dlg_state.details_json["dialog_type"], "prompt");
+    let dialog_text = shown_text(&dlg_state);
+    assert!(
+        dialog_text.contains("prompt \"Enter confirmation code\""),
+        "{dialog_text}"
+    );
 
     tool.execute(
         make_invocation(
@@ -1703,7 +1922,7 @@ async fn console_network_har_cookies_storage_downloads_dialogs_emulation_tracing
         .queued_events
         .push(json!({
             "method": "Page.javascriptDialogOpening",
-            "sessionId": "sess-target-1",
+            "sessionId": session,
             "params": {
                 "type": "confirm",
                 "message": "Leave page?",
@@ -1715,7 +1934,7 @@ async fn console_network_har_cookies_storage_downloads_dialogs_emulation_tracing
             make_invocation(
                 132,
                 BROWSER_TOOL_ID,
-                json!({ "action": "dialog" }),
+                json!({ "action": "console" }),
                 caps.clone(),
             ),
             make_ctx(132),
@@ -1913,9 +2132,17 @@ async fn console_network_har_cookies_storage_downloads_dialogs_emulation_tracing
             .unwrap()
             >= 5
     );
+    let audit_text = shown_text(&broken_audit);
+    assert!(audit_text.contains("img[src=\"hero.png\"]"), "{audit_text}");
 
+    tool.supervisor()
+        .lock()
+        .await
+        .shutdown()
+        .await
+        .expect("shutdown");
+    drop(fs::remove_dir_all(&browser_folder));
     drop(fs::remove_dir_all(&workspace));
-    drop(fs::remove_dir_all(&private_storage));
 }
 
 #[tokio::test]
@@ -2787,6 +3014,123 @@ async fn storage_state_and_cookie_operations_use_live_frame_origin_and_host_only
 }
 
 #[tokio::test]
+async fn clearing_all_cookies_leaves_those_of_other_sites() {
+    let server = RichMockServer::start().await;
+    let tool =
+        BrowserTool::new(BrowserToolConfig::new(&server.ws_url).with_policy(portal_policy()));
+    let other_site = json!({
+        "name": "session_token",
+        "value": "bank-session",
+        "domain": "bank.example.net",
+        "path": "/"
+    });
+    server
+        .state
+        .lock()
+        .expect("lock")
+        .cookies
+        .push(other_site.clone());
+    open_portal(&tool).await;
+
+    let arguments = json!({ "action": "cookies", "operation": "clear" });
+    let cleared = call(&tool, arguments, &portal_caps())
+        .await
+        .expect("clear cookies");
+
+    assert_eq!(cleared.details_json["deleted"], 1);
+    assert_eq!(server.state.lock().expect("lock").cookies, [other_site]);
+}
+
+#[tokio::test]
+async fn open_dialogs_can_be_answered_and_the_page_is_checked_after_the_last_one() {
+    let server = RichMockServer::start().await;
+    let tool = BrowserTool::new(
+        BrowserToolConfig::new(&server.ws_url)
+            .with_command_timeout_ms(1_000)
+            .with_policy(portal_policy()),
+    );
+    let caps = portal_caps();
+    let opened = open_portal(&tool).await;
+    server
+        .state
+        .lock()
+        .expect("lock")
+        .queued_events
+        .push(json!({
+            "method": "Page.javascriptDialogOpening",
+            "sessionId": opened.details_json["session_id"],
+            "params": { "type": "confirm", "message": "Delete it?" }
+        }));
+    call(&tool, json!({ "action": "console" }), &caps)
+        .await
+        .expect("flush the event");
+    server.state.lock().expect("lock").open_dialogs = 2;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let state = call(&tool, json!({ "action": "dialog" }), &caps)
+            .await
+            .expect("dialog state");
+        if state.details_json["open"] == true {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the dialog was not reported"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let accept = json!({ "action": "dialog", "accept": true });
+    let first = call(&tool, accept.clone(), &caps)
+        .await
+        .expect("answer the first dialog");
+    assert!(
+        shown_text(&first).contains("alert \"next one\""),
+        "{}",
+        shown_text(&first)
+    );
+
+    server.state.lock().expect("lock").override_frame_url =
+        Some("https://evil.example.net/".to_owned());
+    let left_the_site = call(&tool, accept, &caps).await;
+    assert!(
+        matches!(left_the_site, Err(SdkError::CapabilityDenied(_))),
+        "{left_the_site:?}"
+    );
+    assert_eq!(server.state.lock().expect("lock").handled_dialogs.len(), 2);
+}
+
+#[tokio::test]
+async fn requests_of_a_busy_page_do_not_hide_what_it_shows() {
+    let server = RichMockServer::start().await;
+    let tool =
+        BrowserTool::new(BrowserToolConfig::new(&server.ws_url).with_policy(portal_policy()));
+    let opened = open_portal(&tool).await;
+    let session = &opened.details_json["session_id"];
+    let requests = (0..2_000).map(|number| {
+        json!({
+            "method": "Network.requestWillBeSent",
+            "sessionId": session,
+            "params": {
+                "requestId": format!("r{number}"),
+                "request": { "url": "https://portal.example.com/poll" }
+            }
+        })
+    });
+    server
+        .state
+        .lock()
+        .expect("lock")
+        .queued_events
+        .extend(requests);
+
+    call(&tool, json!({ "action": "snapshot" }), &portal_caps())
+        .await
+        .expect("snapshot of a busy page");
+}
+
+#[tokio::test]
 async fn rich_selector_interactions_enforce_occlusion_hit_test_and_scroll_checks_origin_on_miss() {
     let server = RichMockServer::start().await;
     let tool = BrowserTool::new(
@@ -3577,134 +3921,83 @@ async fn storage_state_import_requires_secret_use_grant_before_reading_disk_or_c
 }
 
 #[tokio::test]
-async fn open_tab_confines_downloads_by_default_and_denies_when_unconfigured() {
+async fn downloads_are_confined_in_a_started_browser_and_untouched_in_that_of_the_user() {
     let server = RichMockServer::start().await;
-    let dl_dir = make_temp_dir("default-dl-confined");
-    let canonical_dl = canonicalize_confinement_root(&dl_dir).expect("canonical dl_dir");
+    let folder = make_temp_dir("downloads");
+    let download_dir = folder.join("data").join("browser-downloads");
 
-    // 1. Configured `download_dir` immediately invokes `Browser.setDownloadBehavior(allow, dir)`
-    //    before any navigation or click can trigger an unconfined download.
+    // 1. A started browser saves only in `download_dir`, which is created, and knows that before
+    //    any navigation or click can trigger a download.
     let confined_tool = BrowserTool::new(
-        BrowserToolConfig::new(&server.ws_url)
+        started_browser_config(&server, &folder)
             .with_mode(BrowserMode::Visible)
-            .with_download_dir(&dl_dir)
-            .with_policy(
-                BrowserSecurityPolicy::new()
-                    .with_allowed_origin("https://portal.example.com")
-                    .expect("origin"),
-            ),
+            .with_download_dir(&download_dir)
+            .with_policy(portal_policy()),
     );
-    confined_tool
-        .execute(
-            make_invocation(
-                1,
-                BROWSER_TOOL_ID,
-                json!({ "action": "open", "url": "https://portal.example.com/files" }),
-                portal_caps(),
-            ),
-            make_ctx(1),
-        )
-        .await
-        .expect("open with download_dir");
-
+    open_portal(&confined_tool).await;
     {
         let guard = server.state.lock().expect("lock");
-        let dl_pos = guard
-            .commands
-            .iter()
-            .position(|(method, _)| method == "Browser.setDownloadBehavior")
-            .expect("open_tab must invoke Browser.setDownloadBehavior");
-        let nav_pos = guard
-            .commands
-            .iter()
-            .position(|(method, _)| method == "Page.navigate")
-            .expect("open_tab must navigate");
-        assert!(
-            dl_pos < nav_pos,
-            "Browser.setDownloadBehavior must run BEFORE Page.navigate"
-        );
-        let (_, params) = &guard.commands[dl_pos];
+        let position = |name: &str| {
+            guard
+                .commands
+                .iter()
+                .position(|(method, _)| method == name)
+                .unwrap_or_else(|| panic!("`{name}` was not sent"))
+        };
+        let restricted = position("Browser.setDownloadBehavior");
+        assert!(restricted < position("Page.navigate"));
+        let (_, params) = &guard.commands[restricted];
+        let canonical = canonicalize_confinement_root(&download_dir).expect("created folder");
         assert_eq!(params["behavior"], "allow");
         assert_eq!(params["eventsEnabled"], true);
-        assert_eq!(params["downloadPath"], canonical_dl.display().to_string());
+        assert_eq!(params["downloadPath"], canonical.display().to_string());
     }
 
-    // 2. Without `download_dir`, `open_tab` fails closed with `behavior = "deny"`.
+    // 2. Without a folder it refuses downloads.
     server.state.lock().expect("lock").commands.clear();
-    let denied_dl_tool = BrowserTool::new(
-        BrowserToolConfig::new(&server.ws_url)
-            .with_mode(BrowserMode::Visible)
-            .with_policy(
-                BrowserSecurityPolicy::new()
-                    .with_allowed_origin("https://portal.example.com")
-                    .expect("origin"),
-            ),
-    );
-    denied_dl_tool
-        .execute(
-            make_invocation(
-                2,
-                BROWSER_TOOL_ID,
-                json!({ "action": "open", "url": "https://portal.example.com/files" }),
-                portal_caps(),
-            ),
-            make_ctx(2),
-        )
-        .await
-        .expect("open without download_dir");
-
+    let denied_tool =
+        BrowserTool::new(started_browser_config(&server, &folder).with_policy(portal_policy()));
+    open_portal(&denied_tool).await;
     {
         let guard = server.state.lock().expect("lock");
         let (_, params) = guard
             .commands
             .iter()
             .find(|(method, _)| method == "Browser.setDownloadBehavior")
-            .expect("open_tab without download_dir must still invoke Browser.setDownloadBehavior");
+            .expect("downloads must be refused");
         assert_eq!(params["behavior"], "deny");
-        assert_eq!(params["eventsEnabled"], true);
         assert!(params.get("downloadPath").is_none());
     }
 
-    // 3. Configured `download_dir` that does not exist yet still succeeds on `open_tab` and fails
-    // closed with `behavior = "deny"` (never falling back to OS `~/Downloads`).
+    // 3. The setting would also apply to the user's own tabs in a browser that already ran.
     server.state.lock().expect("lock").commands.clear();
-    let missing_dl_dir = dl_dir.join("not-created-yet");
-    let missing_dl_tool = BrowserTool::new(
+    let attached_tool = BrowserTool::new(
         BrowserToolConfig::new(&server.ws_url)
-            .with_mode(BrowserMode::Visible)
-            .with_download_dir(&missing_dl_dir)
-            .with_policy(
-                BrowserSecurityPolicy::new()
-                    .with_allowed_origin("https://portal.example.com")
-                    .expect("origin"),
-            ),
+            .with_download_dir(&download_dir)
+            .with_policy(portal_policy()),
     );
-    missing_dl_tool
-        .execute(
-            make_invocation(
-                3,
-                BROWSER_TOOL_ID,
-                json!({ "action": "open", "url": "https://portal.example.com/files" }),
-                portal_caps(),
-            ),
-            make_ctx(3),
-        )
-        .await
-        .expect("open with not-yet-created download_dir should succeed with downloads denied");
-
-    {
-        let guard = server.state.lock().expect("lock");
-        let (_, params) = guard
+    open_portal(&attached_tool).await;
+    let set_dir = json!({ "action": "downloads", "operation": "set_dir", "path": "mine" });
+    let refused = call(&attached_tool, set_dir, &portal_caps()).await;
+    assert!(
+        matches!(refused, Err(SdkError::InvalidArgument(_))),
+        "{refused:?}"
+    );
+    assert!(
+        !server
+            .state
+            .lock()
+            .expect("lock")
             .commands
             .iter()
-            .find(|(method, _)| method == "Browser.setDownloadBehavior")
-            .expect("open_tab with missing download_dir must invoke Browser.setDownloadBehavior");
-        assert_eq!(params["behavior"], "deny");
-        assert_eq!(params["eventsEnabled"], true);
-        assert!(params.get("downloadPath").is_none());
-    }
+            .any(|(method, _)| method.ends_with("setDownloadBehavior"))
+    );
 
-    drop(fs::remove_dir_all(&dl_dir));
+    for tool in [confined_tool, denied_tool] {
+        let mut supervisor = tool.supervisor().lock().await;
+        supervisor.shutdown().await.expect("shutdown");
+    }
+    drop(fs::remove_dir_all(&folder));
 }
 
 #[tokio::test]
@@ -3722,7 +4015,8 @@ async fn har_downloads_dialogs_and_console_redact_fragments_userinfo_and_presign
                     .expect("origin"),
             ),
     );
-    let caps = portal_caps();
+    let mut caps = portal_caps();
+    caps.push(workspace_write_cap(None));
 
     tool.execute(
         make_invocation(

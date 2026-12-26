@@ -11,13 +11,15 @@
 //! (`openat2`/`O_NOFOLLOW`/`NtCreateFile`), and all path containment checks route through
 //! [`oms_platform_fs_safe::WorkspaceBoundary`]. Direct OS path resolution is required only
 //! because Chromium's CDP (`DOM.setFileInputFiles`, `Browser.setDownloadBehavior`) accepts OS
-//! filesystem paths rather than OMS host capability handles (RFC-0002 §4.4.2). The single narrow
+//! filesystem paths rather than OMS host capability handles (RFC-0002 §4.4.2). The
 //! `std::fs::create_dir` call in [`resolve_confined_directory`] creates one validated portable
 //! segment at a time beneath a [`ConfinedRoot`]-verified parent and immediately re-verifies the
 //! created entry via [`ConfinedRoot::stat_entry`], because `ConfinedRoot` does not currently
-//! expose a public directory-creation helper.
+//! expose a public directory-creation helper. `create_private_directory` creates only a root that
+//! the host configured, before anything is resolved below it.
 
 use std::{
+    borrow::Cow,
     env, fs, io,
     path::{Path, PathBuf},
 };
@@ -51,6 +53,34 @@ fn make_absolute_root(root: &Path) -> Result<PathBuf, BrowserError> {
                     root.display()
                 ))
             })
+    }
+}
+
+/// Create a root that the host configured, readable only for the owner on Unix. An existing one
+/// stays as it is, and the caller still has to check it.
+pub(crate) fn create_private_directory(root: &Path) -> Result<(), BrowserError> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+
+        builder.mode(0o700);
+    }
+    builder.create(root).map_err(|error| {
+        BrowserError::InvalidArgument(format!(
+            "failed creating private directory `{}`: {error}",
+            root.display()
+        ))
+    })
+}
+
+/// `raw_path` with the separator of relative resource paths, which Windows also accepts.
+pub(crate) fn with_forward_slashes(raw_path: &str) -> Cow<'_, str> {
+    if cfg!(windows) {
+        Cow::Owned(raw_path.replace('\\', "/"))
+    } else {
+        Cow::Borrowed(raw_path)
     }
 }
 
@@ -197,12 +227,7 @@ fn resolve_confined_relative(
         return Ok((canonical_root, validated));
     }
 
-    let normalized = if cfg!(windows) {
-        raw_path.replace('\\', "/")
-    } else {
-        raw_path.to_owned()
-    };
-    let validated = validate_confined_relative_str(&normalized, raw_path)?;
+    let validated = validate_confined_relative_str(&with_forward_slashes(raw_path), raw_path)?;
     if validated.is_empty() && !allow_root {
         return Err(BrowserError::InvalidArgument(
             "file path must name a file inside the workspace root".to_owned(),
@@ -574,13 +599,35 @@ pub fn write_confined_private_bytes(
     Ok(join_relative_segments(&canonical_root, &rel_str))
 }
 
+fn output_exists_error(raw_path: &str) -> BrowserError {
+    BrowserError::InvalidArgument(format!(
+        "`{raw_path}` already exists; choose another path, or pass `overwrite: true` to replace it"
+    ))
+}
+
+/// Fail if [`write_confined_bytes`] could not write to `raw_path`. For data that is lost if it
+/// cannot be written once it was collected.
+pub(crate) fn check_confined_write_target(
+    root: &Path,
+    raw_path: &str,
+    overwrite: bool,
+) -> Result<(), BrowserError> {
+    let target = resolve_confined_write_path(root, raw_path)?;
+    if !overwrite && fs::symlink_metadata(target).is_ok() {
+        return Err(output_exists_error(raw_path));
+    }
+    Ok(())
+}
+
 /// Atomically write `bytes` to a workspace-confined file path via
 /// [`ConfinedRoot::write_file_atomic`], creating intermediate subdirectories strictly inside
-/// `root` and enforcing [`MAX_CONFINED_WRITE_BYTES`] (`CS-19`, `CS-34`, `CS-37`).
+/// `root` and enforcing [`MAX_CONFINED_WRITE_BYTES`] (`CS-19`, `CS-34`, `CS-37`). An existing file
+/// is replaced only with `overwrite`.
 pub fn write_confined_bytes(
     root: &Path,
     raw_path: &str,
     bytes: &[u8],
+    overwrite: bool,
 ) -> Result<PathBuf, BrowserError> {
     if bytes.len() > MAX_CONFINED_WRITE_BYTES {
         return Err(BrowserError::InvalidArgument(format!(
@@ -597,9 +644,10 @@ pub fn write_confined_bytes(
         ))
     })?;
     confined
-        .write_file_atomic(&rel_str, bytes, true, true)
-        .map_err(|error| {
-            BrowserError::InvalidArgument(format!("failed writing `{raw_path}`: {error}"))
+        .write_file_atomic(&rel_str, bytes, true, overwrite)
+        .map_err(|error| match error {
+            FsSafeError::AlreadyExists { .. } => output_exists_error(raw_path),
+            other => BrowserError::InvalidArgument(format!("failed writing `{raw_path}`: {other}")),
         })?;
     Ok(join_relative_segments(&canonical_root, &rel_str))
 }
@@ -800,8 +848,9 @@ mod tests {
     #[test]
     fn confined_bounded_read_enforces_size_limit_before_returning() {
         let root = temp_workspace("bounded-read");
-        write_confined_bytes(&root, "state/small.json", b"{\"ok\":true}").expect("write small");
-        write_confined_bytes(&root, "state/big.json", &vec![b'x'; 256]).expect("write big");
+        write_confined_bytes(&root, "state/small.json", b"{\"ok\":true}", false)
+            .expect("write small");
+        write_confined_bytes(&root, "state/big.json", &vec![b'x'; 256], false).expect("write big");
 
         let small =
             read_confined_bytes_bounded(&root, "state/small.json", 64).expect("within bound");
@@ -828,11 +877,11 @@ mod tests {
         symlink(&secret, &link).expect("create symlink");
         assert!(resolve_confined_existing_file(&root, "escape.txt").is_err());
         assert!(read_confined_bytes_bounded(&root, "escape.txt", 1024).is_err());
-        assert!(write_confined_bytes(&root, "escape.txt", b"overwrite").is_err());
+        assert!(write_confined_bytes(&root, "escape.txt", b"overwrite", true).is_err());
 
         let dir_link = root.join("escape-dir");
         symlink(&outside, &dir_link).expect("create dir symlink");
-        assert!(write_confined_bytes(&root, "escape-dir/out.png", b"data").is_err());
+        assert!(write_confined_bytes(&root, "escape-dir/out.png", b"data", true).is_err());
         assert!(resolve_confined_write_path(&root, "escape-dir/out.png").is_err());
         assert!(resolve_confined_directory(&root, Some("escape-dir")).is_err());
 
@@ -843,8 +892,8 @@ mod tests {
     #[test]
     fn confined_write_and_download_filename_sanitization_work() {
         let root = temp_workspace("write");
-        let written =
-            write_confined_bytes(&root, "shots/page.png", b"png-data").expect("write confined");
+        let written = write_confined_bytes(&root, "shots/page.png", b"png-data", false)
+            .expect("write confined");
         assert_eq!(
             read_confined_bytes_bounded(&root, "shots/page.png", 1024).expect("read back"),
             b"png-data"
