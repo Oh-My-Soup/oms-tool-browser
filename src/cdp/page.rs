@@ -121,7 +121,7 @@ impl CdpClient {
         nav_wait_timeout: Duration,
     ) -> Result<VerifiedNavigation, BrowserError> {
         // Subscribe BEFORE issuing `Page.navigate` so zero async events are missed!
-        let mut events_rx = self.subscribe_events();
+        let mut events_rx = self.subscribe_page_events();
 
         let nav_res = self
             .send_command("Page.navigate", json!({ "url": url }), session_id)
@@ -164,10 +164,6 @@ impl CdpClient {
                     }
 
                     if ev.method == "Page.frameNavigated" {
-                        if ev.params.pointer("/frame/parentId").is_some() {
-                            // An embedded frame. If its address was refused, it shows an error page.
-                            continue;
-                        }
                         let nav_url = ev
                             .params
                             .get("frame")
@@ -249,19 +245,32 @@ impl CdpClient {
     }
 
     /// `Page.captureScreenshot` -> returns base64-encoded image string.
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "`params` is the JSON object literal built in this function"
-    )]
     pub async fn page_capture_screenshot(
         &self,
         session_id: Option<&str>,
         format: &str,
         clip: Option<ViewportClip>,
     ) -> Result<String, BrowserError> {
+        self.page_capture_screenshot_with_options(session_id, format, clip, false, None)
+            .await
+    }
+
+    /// `Page.captureScreenshot` with optional full-page (`captureBeyondViewport`) and quality controls.
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "`params` is the JSON object literal built in this function"
+    )]
+    pub async fn page_capture_screenshot_with_options(
+        &self,
+        session_id: Option<&str>,
+        format: &str,
+        clip: Option<ViewportClip>,
+        capture_beyond_viewport: bool,
+        quality: Option<u8>,
+    ) -> Result<String, BrowserError> {
         let mut params = json!({
             "format": format,
-            "captureBeyondViewport": false,
+            "captureBeyondViewport": capture_beyond_viewport,
         });
         if let Some(clip) = clip {
             params["clip"] = json!({
@@ -271,6 +280,11 @@ impl CdpClient {
                 "height": clip.height,
                 "scale": clip.scale,
             });
+        }
+        if let Some(qual) = quality {
+            if format != "png" {
+                params["quality"] = json!(qual.min(100));
+            }
         }
 
         let res = self
@@ -309,6 +323,16 @@ fn frame_document_url(frame: &Value) -> Option<String> {
         .and_then(Value::as_str)
         .unwrap_or("");
     Some(format!("{url}{fragment}"))
+}
+
+/// Whether an event tells which document a main frame shows, or that it has loaded. An embedded
+/// frame does not count: if its address was refused, it shows an error page.
+pub(super) fn is_main_frame_event(event: &CdpEvent) -> bool {
+    match event.method.as_str() {
+        "Page.loadEventFired" => true,
+        "Page.frameNavigated" => event.params.pointer("/frame/parentId").is_none(),
+        _ => false,
+    }
 }
 
 /// URL committed by a main-frame `Page.frameNavigated` event, or `None` for any other event.

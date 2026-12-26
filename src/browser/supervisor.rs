@@ -1,23 +1,42 @@
-//! The supervisor: connection, tabs and origin checks.
+//! The supervisor: connection, managed browser auto-launch, tabs and origin checks.
 
+mod observe_actions;
 mod page_actions;
+mod rich_actions;
+mod state_actions;
 
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use oms_contracts::CapabilitySpec;
 use serde::{Deserialize, Serialize};
 
-pub use self::page_actions::BrowserScreenshot;
+pub use self::{
+    observe_actions::{
+        DEFAULT_WAIT_TIMEOUT_MS, MAX_WAIT_TIMEOUT_MS, WaitSelectorState, WaitTextOptions,
+    },
+    page_actions::{BrowserScreenshot, MAX_EVAL_EXPRESSION_BYTES, ScreenshotCaptureOptions},
+    rich_actions::{DragTarget, SelectOptionCriteria},
+};
 use crate::{
     browser::{
         config::{BrowserMode, BrowserToolConfig},
         request_guard::RequestGuard,
         tab::{ManagedTab, ManagedTabSummary, PageAccess, normalize_tab_name},
+        tab_telemetry::TabTelemetry,
         viewport::BrowserViewport,
     },
     cdp::{CdpClient, CdpTargetInfo},
     error::BrowserError,
+    launcher::ManagedBrowserLauncher,
+    path_confinement::{
+        create_private_directory, resolve_confined_directory, validate_private_storage_root,
+    },
     policy::{BrowserSecurityPolicy, NormalizedOrigin, is_loopback_relay_url},
+    screenshot::ScreenshotDiffTracker,
 };
 
 /// Result returned by [`BrowserSupervisor::apply_mode_change`].
@@ -31,14 +50,17 @@ pub struct ModeChangeOutcome {
     pub tabs_not_closed: Vec<String>,
 }
 
-/// Instance-scoped pure-Rust browser supervisor managing CDP connections, tab sessions,
-/// ARIA snapshot ref tables, display modes, and SSRF/`B5` security invariants.
+/// Instance-scoped pure-Rust browser supervisor managing CDP connections, optional managed
+/// Chromium/Chrome/Edge lifecycle, tab sessions, ARIA snapshot ref tables, telemetry, display
+/// modes, and SSRF/`B5` security invariants.
 ///
 /// Contains ZERO process-global statics (RFC-0001 §6.2).
 pub struct BrowserSupervisor {
     config: BrowserToolConfig,
     mode: BrowserMode,
     client: Option<CdpClient>,
+    active_ws_url: Option<String>,
+    managed_browser: Option<ManagedBrowserLauncher>,
     tabs: BTreeMap<String, ManagedTab>,
 }
 
@@ -51,6 +73,7 @@ impl std::fmt::Debug for BrowserSupervisor {
         f.debug_struct("BrowserSupervisor")
             .field("cdp_ws_url", &self.config.cdp_ws_url)
             .field("mode", &self.mode)
+            .field("managed_browser_active", &self.managed_browser.is_some())
             .field("open_tabs", &self.tabs.keys().collect::<Vec<_>>())
             .finish()
     }
@@ -64,6 +87,8 @@ impl BrowserSupervisor {
             config,
             mode,
             client: None,
+            active_ws_url: None,
+            managed_browser: None,
             tabs: BTreeMap::new(),
         }
     }
@@ -80,6 +105,60 @@ impl BrowserSupervisor {
         &self.config.policy
     }
 
+    /// Loopback WebSocket URL of the currently running managed browser, if auto-launched.
+    pub fn managed_browser_ws_url(&self) -> Option<&str> {
+        self.managed_browser
+            .as_ref()
+            .map(ManagedBrowserLauncher::ws_url)
+    }
+
+    /// Whether this supervisor started the browser at `ws_url`. In any other browser, settings that
+    /// go beyond a tab belong to the user.
+    pub(super) fn started_browser(&self, ws_url: &str) -> bool {
+        self.managed_browser_ws_url() == Some(ws_url)
+    }
+
+    /// Configured workspace root used to confine uploads, screenshot saves, HAR, and trace exports.
+    pub(super) fn workspace_root(&self) -> Result<&Path, BrowserError> {
+        self.config.workspace_root.as_deref().ok_or_else(|| {
+            BrowserError::InvalidArgument(
+                "operation requires a configured `workspace_root` for path confinement".to_owned(),
+            )
+        })
+    }
+
+    /// Configured download confinement root (explicit `download_dir` or `workspace_root`).
+    pub(super) fn download_root(&self) -> Result<&Path, BrowserError> {
+        self.config
+            .download_dir
+            .as_deref()
+            .or(self.config.workspace_root.as_deref())
+            .ok_or_else(|| {
+                BrowserError::InvalidArgument(
+                    "download operations require a configured `download_dir` or `workspace_root`"
+                        .to_owned(),
+                )
+            })
+    }
+
+    /// Whether [`Self::download_root`] is the workspace.
+    pub(super) fn downloads_in_workspace(&self) -> bool {
+        self.config.download_dir.is_none() && self.config.workspace_root.is_some()
+    }
+
+    /// Configured private root for raw `storage_state` credential files — MUST be explicitly
+    /// configured, strictly disjoint from `workspace_root`, and outside any git repository.
+    pub(super) fn storage_state_root(&self) -> Result<PathBuf, BrowserError> {
+        let configured = self.config.storage_state_dir.as_deref().ok_or_else(|| {
+            BrowserError::InvalidArgument(
+                "persisting or loading raw `storage_state` files requires a dedicated private `storage_state_dir` outside `workspace_root`"
+                    .to_owned(),
+            )
+        })?;
+        create_private_directory(configured)?;
+        validate_private_storage_root(configured, self.config.workspace_root.as_deref())
+    }
+
     /// Origin of the page that a tab shows. `None` for an empty page.
     pub(super) fn shown_origin(
         &self,
@@ -92,37 +171,95 @@ impl BrowserSupervisor {
         }
     }
 
+    async fn ensure_managed_browser(&mut self) -> Result<String, BrowserError> {
+        let reuse = self
+            .managed_browser
+            .as_mut()
+            .is_some_and(|launcher| launcher.mode() == self.mode && launcher.is_running());
+        if reuse {
+            if let Some(launcher) = &self.managed_browser {
+                return Ok(launcher.ws_url().to_owned());
+            }
+        }
+        if let Some(mut stale) = self.managed_browser.take() {
+            drop(stale.shutdown().await);
+        }
+        let mut launch_cfg = self.config.launch_config.clone();
+        launch_cfg.mode = self.mode;
+        launch_cfg.viewport = self.config.default_viewport.clamp_coordinate_safe();
+        let launcher = ManagedBrowserLauncher::launch(launch_cfg).await?;
+        let ws_url = launcher.ws_url().to_owned();
+        self.managed_browser = Some(launcher);
+        Ok(ws_url)
+    }
+
     async fn ensure_client(
         &mut self,
         override_ws_url: Option<&str>,
     ) -> Result<CdpClient, BrowserError> {
-        let new_ws_url = override_ws_url.filter(|custom| *custom != self.config.cdp_ws_url);
-        match new_ws_url {
-            Some(custom) => {
-                if !self.config.allow_loopback_relay_override || !is_loopback_relay_url(custom) {
-                    return Err(BrowserError::SsrfBlocked {
-                        url: custom.to_owned(),
-                        reason: "CDP relay override URL must be an explicitly permitted loopback endpoint"
-                            .to_owned(),
-                    });
-                }
-            }
-            None => {
+        let connect_timeout = Duration::from_millis(self.config.command_timeout_ms);
+        let trimmed_override = override_ws_url
+            .map(str::trim)
+            .filter(|custom| !custom.is_empty());
+
+        if let Some(custom) = trimmed_override {
+            let matches_active = self.active_ws_url.as_deref() == Some(custom);
+            if matches_active {
                 if let Some(existing) = self.client.as_ref().filter(|client| !client.is_closed()) {
                     return Ok(existing.clone());
+                }
+            } else if !self.config.allow_loopback_relay_override || !is_loopback_relay_url(custom) {
+                return Err(BrowserError::SsrfBlocked {
+                    url: custom.to_owned(),
+                    reason:
+                        "CDP relay override URL must be an explicitly permitted loopback endpoint"
+                            .to_owned(),
+                });
+            }
+
+            let client = CdpClient::connect(custom, connect_timeout).await?;
+            // Only now, so that a wrong address does not replace a connection that works.
+            custom.clone_into(&mut self.config.cdp_ws_url);
+            self.active_ws_url = Some(custom.to_owned());
+            self.client = Some(client.clone());
+            return Ok(client);
+        }
+
+        if let Some(existing) = self.client.as_ref().filter(|client| !client.is_closed()) {
+            return Ok(existing.clone());
+        }
+
+        let configured_ws = self.config.cdp_ws_url.trim().to_owned();
+        if !configured_ws.is_empty() {
+            match CdpClient::connect(&configured_ws, connect_timeout).await {
+                Ok(client) => {
+                    self.active_ws_url = Some(configured_ws);
+                    self.client = Some(client.clone());
+                    return Ok(client);
+                }
+                Err(connect_error) => {
+                    if !self.config.auto_launch {
+                        return Err(connect_error);
+                    }
+                    let managed_ws = self.ensure_managed_browser().await?;
+                    let client = CdpClient::connect(&managed_ws, connect_timeout).await?;
+                    self.active_ws_url = Some(managed_ws);
+                    self.client = Some(client.clone());
+                    return Ok(client);
                 }
             }
         }
 
-        let client = CdpClient::connect(
-            new_ws_url.unwrap_or(&self.config.cdp_ws_url),
-            Duration::from_millis(self.config.command_timeout_ms),
-        )
-        .await?;
-        // Only now, so that a wrong address does not replace a connection that works.
-        if let Some(ws_url) = new_ws_url {
-            ws_url.clone_into(&mut self.config.cdp_ws_url);
+        if !self.config.auto_launch {
+            return Err(BrowserError::CdpTransport(
+                "no CDP WebSocket URL configured and managed browser auto_launch is disabled"
+                    .to_owned(),
+            ));
         }
+
+        let managed_ws = self.ensure_managed_browser().await?;
+        let client = CdpClient::connect(&managed_ws, connect_timeout).await?;
+        self.active_ws_url = Some(managed_ws);
         self.client = Some(client.clone());
         Ok(client)
     }
@@ -164,6 +301,21 @@ impl BrowserSupervisor {
             })?;
         }
 
+        let browser_url = self
+            .active_ws_url
+            .clone()
+            .unwrap_or_else(|| self.config.cdp_ws_url.clone());
+        // The setting for downloads applies to the whole browser, so that of the user is left alone.
+        let controls_downloads = self.started_browser(&browser_url);
+        // Checked before there is a target, so that an invalid folder does not leave a tab behind.
+        let initial_download_dir = match self.config.download_dir.as_deref() {
+            Some(root) if controls_downloads => {
+                create_private_directory(root)?;
+                Some(resolve_confined_directory(root, None)?)
+            }
+            _ => None,
+        };
+
         let new_target = NewTarget {
             target_id: Some(client.target_create_target("about:blank").await?),
             client: &client,
@@ -176,11 +328,23 @@ impl BrowserSupervisor {
             granted_caps,
         )
         .await?;
+
+        if controls_downloads {
+            restrict_downloads(
+                &client,
+                session_id.as_deref(),
+                initial_download_dir.as_deref(),
+            )
+            .await?;
+        }
+
         let target_id = new_target.keep();
+
+        let telemetry = TabTelemetry::spawn(&client, session_id.clone(), initial_download_dir);
 
         let tab = ManagedTab {
             name: tab_name.clone(),
-            cdp_ws_url: self.config.cdp_ws_url.clone(),
+            cdp_ws_url: browser_url,
             target_id,
             session_id,
             url: "about:blank".to_owned(),
@@ -191,6 +355,9 @@ impl BrowserSupervisor {
             mode: self.mode,
             viewport: safe_viewport,
             aria_refs: BTreeMap::new(),
+            snapshot_baselines: BTreeMap::new(),
+            screenshot_diff: ScreenshotDiffTracker::default(),
+            telemetry,
             requests,
         };
 
@@ -293,15 +460,8 @@ impl BrowserSupervisor {
         }
     }
 
-    /// Start an operation on a page, after checking that its current document is allowed.
-    ///
-    /// Before returning anything read from the page, call [`Self::check_page_origin`] again: the
-    /// page can navigate at any time, and it did not have to be the checked document that answered.
-    async fn begin_page_access(
-        &mut self,
-        tab_name: &str,
-        granted_caps: &[CapabilitySpec],
-    ) -> Result<PageAccess, BrowserError> {
+    /// The connection to the page of a tab, without a check of what the page shows.
+    pub(super) fn connect_page(&self, tab_name: &str) -> Result<PageAccess, BrowserError> {
         let tab = self
             .tabs
             .get(tab_name)
@@ -309,11 +469,23 @@ impl BrowserSupervisor {
                 tab_name: tab_name.to_owned(),
             })?;
         let client = tab.requests.client()?;
-        let mut access = PageAccess {
-            events: client.subscribe_events(),
+        Ok(PageAccess {
+            events: client.subscribe_page_events(),
             client,
             session_id: tab.session_id.clone(),
-        };
+        })
+    }
+
+    /// Start an operation on a page, after checking that its current document is allowed.
+    ///
+    /// Before returning anything read from the page, call [`Self::check_page_origin`] again: the
+    /// page can navigate at any time, and it did not have to be the checked document that answered.
+    pub(super) async fn begin_page_access(
+        &mut self,
+        tab_name: &str,
+        granted_caps: &[CapabilitySpec],
+    ) -> Result<PageAccess, BrowserError> {
+        let mut access = self.connect_page(tab_name)?;
         self.check_page_origin(tab_name, granted_caps, &mut access)
             .await?;
         Ok(access)
@@ -322,7 +494,7 @@ impl BrowserSupervisor {
     /// Check every document the tab has shown since the last check, including the current one.
     /// Closes the tab if any of them is on an origin that is not allowed, or if the page was kept
     /// from going to one.
-    async fn check_page_origin(
+    pub(super) async fn check_page_origin(
         &mut self,
         tab_name: &str,
         granted_caps: &[CapabilitySpec],
@@ -393,8 +565,21 @@ impl BrowserSupervisor {
                 tab.requests.popups(),
             )
         };
-        let client = if cdp_ws_url == self.config.cdp_ws_url {
-            self.ensure_client(None).await?
+        let is_current_browser = self.active_ws_url.as_deref() == Some(cdp_ws_url.as_str())
+            || cdp_ws_url == self.config.cdp_ws_url;
+        let client = if is_current_browser {
+            if let Some(existing) = self.client.as_ref().filter(|client| !client.is_closed()) {
+                existing.clone()
+            } else {
+                let connected = CdpClient::connect(
+                    &cdp_ws_url,
+                    Duration::from_millis(self.config.command_timeout_ms),
+                )
+                .await?;
+                self.active_ws_url = Some(cdp_ws_url.clone());
+                self.client = Some(connected.clone());
+                connected
+            }
         } else {
             let connected = CdpClient::connect(
                 &cdp_ws_url,
@@ -485,6 +670,13 @@ impl BrowserSupervisor {
             dropped_tabs = closed;
             tabs_not_closed.extend(not_closed.into_iter().map(|(tab_name, _)| tab_name));
             self.mode = new_mode;
+            if tabs_not_closed.is_empty() {
+                if let Some(mut launcher) = self.managed_browser.take() {
+                    drop(launcher.shutdown().await);
+                    self.client = None;
+                    self.active_ws_url = None;
+                }
+            }
         }
 
         Ok(ModeChangeOutcome {
@@ -535,6 +727,17 @@ impl BrowserSupervisor {
             }),
         }
     }
+
+    /// Shut down all tabs and any auto-launched managed browser process cleanly.
+    pub async fn shutdown(&mut self) -> Result<(), BrowserError> {
+        let _ = self.close_all_tabs().await;
+        self.client = None;
+        self.active_ws_url = None;
+        if let Some(mut launcher) = self.managed_browser.take() {
+            launcher.shutdown().await?;
+        }
+        Ok(())
+    }
 }
 
 /// A target that no managed tab owns yet. It is closed if opening the tab fails or is cancelled.
@@ -557,7 +760,8 @@ impl Drop for NewTarget<'_> {
     }
 }
 
-/// Attach to a new empty target, hold back its requests and set its size.
+/// Attach to a new empty target, hold back its requests, enable telemetry domains, and set its
+/// size.
 async fn prepare_target(
     client: &CdpClient,
     target_id: &str,
@@ -584,5 +788,21 @@ async fn prepare_target(
             viewport.is_mobile,
         )
         .await?;
+    client.runtime_enable(session_id.as_deref()).await?;
+    client.network_enable(session_id.as_deref()).await?;
     Ok((session_id, requests))
+}
+
+/// Let the browser save downloads only in `folder`, or refuse them without one.
+async fn restrict_downloads(
+    client: &CdpClient,
+    session_id: Option<&str>,
+    folder: Option<&Path>,
+) -> Result<(), BrowserError> {
+    let Some(folder) = folder else {
+        return client.set_download_behavior(session_id, "deny", None).await;
+    };
+    client
+        .set_download_behavior(session_id, "allow", Some(&folder.display().to_string()))
+        .await
 }

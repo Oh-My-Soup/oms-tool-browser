@@ -9,6 +9,7 @@ use crate::{
         payload::{CdpEvalResult, CdpRemoteObject},
     },
     error::BrowserError,
+    selectors::{BrowserSelector, ISOLATED_SELECTOR_HIT_TEST_FN},
 };
 
 /// Runs on the target of a click, with points in the viewport. Returns the index of the first point
@@ -146,19 +147,172 @@ impl CdpClient {
                 session_id,
             )
             .await?;
-        let reached = reply.pointer("/result/value");
-        if let Some(tag) = reached.and_then(Value::as_str) {
-            return Ok(Err(tag.to_owned()));
+        parse_hit_test_reply(&reply, points)
+    }
+
+    /// Verify via isolated-world `elementsFromPoint` that a click at one of `points` reaches the
+    /// resolved rich selector (and every ancestor iframe boundary) without being occluded or cut off.
+    pub(crate) async fn dom_first_reached_selector_point(
+        &self,
+        session_id: Option<&str>,
+        selector: &BrowserSelector,
+        points: &[(f64, f64)],
+    ) -> Result<Result<(f64, f64), String>, BrowserError> {
+        let selector_val = serde_json::to_value(selector)
+            .map_err(|error| BrowserError::InvalidArgument(format!("invalid selector: {error}")))?;
+        let reply = self
+            .call_in_isolated_world(
+                session_id,
+                ISOLATED_SELECTOR_HIT_TEST_FN,
+                vec![selector_val, json!(points)],
+                true,
+            )
+            .await?;
+        parse_hit_test_reply(&reply, points)
+    }
+
+    /// Resolve the document root node inside the `oms-tool-browser` isolated world and run a
+    /// static `functionDeclaration` with structured JSON arguments (never touches `Runtime.evaluate`).
+    pub(crate) async fn call_in_isolated_world(
+        &self,
+        session_id: Option<&str>,
+        function_declaration: &str,
+        args: Vec<Value>,
+        return_by_value: bool,
+    ) -> Result<Value, BrowserError> {
+        let frame_id = self.page_main_frame_id(session_id).await?;
+        let world = self
+            .send_command(
+                "Page.createIsolatedWorld",
+                json!({ "frameId": frame_id, "worldName": "oms-tool-browser" }),
+                session_id,
+            )
+            .await?;
+        let doc = self
+            .send_command("DOM.getDocument", json!({ "depth": 0 }), session_id)
+            .await?;
+        let mut resolve_params = serde_json::Map::new();
+        if let Some(backend_id) = doc.pointer("/root/backendNodeId").and_then(Value::as_i64) {
+            resolve_params.insert("backendNodeId".to_owned(), json!(backend_id));
+        } else if let Some(node_id) = doc.pointer("/root/nodeId").and_then(Value::as_i64) {
+            resolve_params.insert("nodeId".to_owned(), json!(node_id));
         }
-        reached
-            .and_then(Value::as_u64)
-            .and_then(|index| usize::try_from(index).ok())
-            .and_then(|index| points.get(index))
-            .map(|point| Ok(*point))
+        if let Some(ctx_id) = world.get("executionContextId") {
+            resolve_params.insert("executionContextId".to_owned(), ctx_id.clone());
+        }
+        let node = self
+            .send_command("DOM.resolveNode", Value::Object(resolve_params), session_id)
+            .await?;
+        let object_id = node
+            .pointer("/object/objectId")
+            .and_then(Value::as_str)
             .ok_or_else(|| BrowserError::CdpProtocol {
                 code: None,
-                message: "could not check which element a click reaches".to_owned(),
-            })
+                message: "DOM.resolveNode did not return an isolated-world document objectId"
+                    .to_owned(),
+            })?;
+        self.call_function_on_object(
+            session_id,
+            object_id,
+            function_declaration,
+            args,
+            return_by_value,
+        )
+        .await
+    }
+
+    /// Run a static `functionDeclaration` on an already-resolved CDP `objectId`.
+    pub(crate) async fn call_function_on_object(
+        &self,
+        session_id: Option<&str>,
+        object_id: &str,
+        function_declaration: &str,
+        args: Vec<Value>,
+        return_by_value: bool,
+    ) -> Result<Value, BrowserError> {
+        let wire_args: Vec<Value> = args
+            .into_iter()
+            .map(|val| json!({ "value": val }))
+            .collect();
+        self.send_command(
+            "Runtime.callFunctionOn",
+            json!({
+                "objectId": object_id,
+                "functionDeclaration": function_declaration,
+                "arguments": wire_args,
+                "returnByValue": return_by_value,
+                "awaitPromise": true,
+                "silent": true,
+            }),
+            session_id,
+        )
+        .await
+    }
+
+    /// Resolve a `backendNodeId` inside the isolated world and invoke `function_declaration` on it.
+    pub(crate) async fn call_function_on_backend_node(
+        &self,
+        session_id: Option<&str>,
+        backend_node_id: i64,
+        function_declaration: &str,
+        args: Vec<Value>,
+        return_by_value: bool,
+    ) -> Result<Value, BrowserError> {
+        let frame_id = self.page_main_frame_id(session_id).await?;
+        let world = self
+            .send_command(
+                "Page.createIsolatedWorld",
+                json!({ "frameId": frame_id, "worldName": "oms-tool-browser" }),
+                session_id,
+            )
+            .await?;
+        let node = self
+            .send_command(
+                "DOM.resolveNode",
+                json!({
+                    "backendNodeId": backend_node_id,
+                    "executionContextId": world.get("executionContextId"),
+                }),
+                session_id,
+            )
+            .await?;
+        let object_id = node
+            .pointer("/object/objectId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| BrowserError::CdpProtocol {
+                code: None,
+                message: "DOM.resolveNode did not return an objectId".to_owned(),
+            })?;
+        self.call_function_on_object(
+            session_id,
+            object_id,
+            function_declaration,
+            args,
+            return_by_value,
+        )
+        .await
+    }
+
+    /// `DOM.setFileInputFiles` attaching workspace-confined local files to an `<input type="file">`.
+    pub async fn dom_set_file_input_files(
+        &self,
+        session_id: Option<&str>,
+        backend_node_id: Option<i64>,
+        object_id: Option<&str>,
+        files: &[String],
+    ) -> Result<(), BrowserError> {
+        let mut params = serde_json::Map::new();
+        params.insert("files".to_owned(), json!(files));
+        if let Some(bid) = backend_node_id {
+            params.insert("backendNodeId".to_owned(), json!(bid));
+        }
+        if let Some(oid) = object_id {
+            params.insert("objectId".to_owned(), json!(oid));
+        }
+        let _ = self
+            .send_command("DOM.setFileInputFiles", Value::Object(params), session_id)
+            .await?;
+        Ok(())
     }
 
     /// `DOM.getContentQuads` by `backendNodeId` -> the box of each piece of the element that has a
@@ -207,6 +361,7 @@ impl CdpClient {
             .get("exceptionDetails")
             .and_then(|ed| {
                 ed.pointer("/exception/description")
+                    .or_else(|| ed.pointer("/exception/value"))
                     .or_else(|| ed.get("text"))
                     .and_then(Value::as_str)
             })
@@ -235,6 +390,25 @@ impl CdpClient {
             exception_text,
         })
     }
+}
+
+fn parse_hit_test_reply(
+    reply: &Value,
+    points: &[(f64, f64)],
+) -> Result<Result<(f64, f64), String>, BrowserError> {
+    let reached = reply.pointer("/result/value");
+    if let Some(tag) = reached.and_then(Value::as_str) {
+        return Ok(Err(tag.to_owned()));
+    }
+    reached
+        .and_then(Value::as_u64)
+        .and_then(|index| usize::try_from(index).ok())
+        .and_then(|index| points.get(index))
+        .map(|point| Ok(*point))
+        .ok_or_else(|| BrowserError::CdpProtocol {
+            code: None,
+            message: "could not check which element a click reaches".to_owned(),
+        })
 }
 
 /// The box around each quad of a `DOM.getContentQuads` reply, without the empty ones.
